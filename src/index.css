@@ -1490,20 +1490,32 @@ html, body, #root {
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  padding: 6px 8px 6px 14px;
+  padding: 8px 18px;
   border-radius: 22px;
   background: linear-gradient(135deg, rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.08));
   border: 1px solid rgba(255, 255, 255, 0.28);
   color: #ffffff;
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
   font-family: 'Rajdhani', sans-serif;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 700;
   letter-spacing: 0.8px;
   backdrop-filter: blur(5px) saturate(140%);
   -webkit-backdrop-filter: blur(5px) saturate(140%);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  cursor: pointer;
   z-index: 50;
+  transition: transform 0.15s ease, filter 0.15s ease, border-color 0.15s ease;
+}
+
+.proximity-switch-pill:hover {
+  filter: brightness(1.12);
+  transform: translateX(-50%) translateY(-1px);
+  border-color: rgba(0, 240, 255, 0.65);
+}
+
+.proximity-switch-pill:active {
+  transform: translateX(-50%) translateY(1px);
 }
 
 .water-alert-pill {
@@ -1511,59 +1523,130 @@ html, body, #root {
   border-color: rgba(0, 240, 255, 0.5);
   color: #b8f5ff;
   border-radius: 999px;
-  padding: 8px 18px;
   cursor: pointer;
 }
 
 .proximity-switch-pill.is-car-return {
-  border-color: rgba(16, 185, 129, 0.45);
+  border-color: rgba(16, 185, 129, 0.55);
 }
 
-.proximity-enter-btn {
-  padding: 6px 15px;
-  border-radius: 16px;
-  background: linear-gradient(135deg, rgba(0, 240, 255, 0.28), rgba(255, 255, 255, 0.14));
-  border: 1px solid rgba(0, 240, 255, 0.65);
-  color: #ffffff;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
-  font-family: 'Orbitron', sans-serif;
-  font-weight: 800;
-  font-size: 11px;
-  letter-spacing: 1.2px;
-  cursor: pointer;
+.proximity-switch-pill.is-car-return:hover {
+  border-color: rgba(16, 185, 129, 0.85);
+}
+
+.proximity-prompt-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   white-space: nowrap;
-  box-shadow: 0 0 14px rgba(0, 240, 255, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.45);
-  transition: transform 0.15s ease, filter 0.15s ease, box-shadow 0.15s ease;
 }
 
-.proximity-enter-btn:hover {
-  filter: brightness(1.12);
-  transform: translateY(-1px);
-  box-shadow: 0 0 18px rgba(0, 240, 255, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.65);
+.proximity-key-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.08));
+  border: 1px solid rgba(0, 240, 255, 0.75);
+  box-shadow: 0 2px 0 rgba(0, 0, 0, 0.45), 0 0 10px rgba(0, 240, 255, 0.35);
+  color: #00f0ff;
+  font-family: 'Orbitron', sans-serif;
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1;
 }
 
-.proximity-enter-btn:active {
-  transform: translateY(1px);
+.proximity-switch-pill.is-car-return .proximity-key-badge {
+  border-color: rgba(16, 185, 129, 0.75);
+  box-shadow: 0 2px 0 rgba(0, 0, 0, 0.45), 0 0 10px rgba(16, 185, 129, 0.35);
+  color: #10b981;
 }
 
-.proximity-switch-pill.is-car-return .proximity-enter-btn {
-  background: linear-gradient(135deg, rgba(16, 185, 129, 0.32), rgba(255, 255, 255, 0.14));
-  border-color: rgba(16, 185, 129, 0.72);
-  box-shadow: 0 0 14px rgba(16, 185, 129, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+/* Mobile Side "Enter" Button */
+.proximity-mobile-enter-btn {
+  display: none;
 }
 
+/* On mobile / compact landscape: switch popup button to right-side action button */
 @media (max-height: 520px), (max-width: 900px) {
-  .water-alert-pill,
-  .proximity-switch-pill {
+  .water-alert-pill {
     top: 44px;
-    padding: 4px 5px 4px 10px;
+    padding: 6px 12px;
     font-size: 10px;
     gap: 6px;
     white-space: nowrap;
   }
 
-  .proximity-enter-btn {
-    padding: 4px 10px;
-    font-size: 9px;
+  /* Desktop prompt is hidden on mobile screens */
+  .proximity-desktop-prompt {
+    display: none !important;
+  }
+
+  /* Side "Enter" button matching navigation touch buttons (steer, brake, gas) */
+  .proximity-mobile-enter-btn {
+    display: inline-flex !important;
+    position: absolute;
+    bottom: 210px;
+    right: 32px;
+    width: 126px;
+    height: 38px;
+    padding: 0 12px;
+    border-radius: 12px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    background: rgba(14, 20, 30, 0.22);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    font-family: 'Rajdhani', sans-serif;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    box-shadow: none;
+    text-shadow: none;
+    backdrop-filter: blur(3px);
+    -webkit-backdrop-filter: blur(3px);
+    cursor: pointer;
+    pointer-events: auto;
+    touch-action: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+    -webkit-user-select: none;
+    outline: none;
+    opacity: 0.55;
+    z-index: 55;
+    transition: opacity 0.1s ease, transform 0.05s ease, background 0.1s ease;
+  }
+
+  .proximity-mobile-enter-btn:hover {
+    background: rgba(14, 20, 30, 0.22);
+    border-color: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    transform: none;
+    opacity: 0.55;
+  }
+
+  .proximity-mobile-enter-btn:active {
+    transform: scale(0.93);
+    opacity: 0.78;
+    background: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.35);
+    color: #ffffff;
+  }
+}
+
+@media (max-height: 420px) {
+  .proximity-mobile-enter-btn {
+    bottom: 195px;
+    right: 28px;
+    width: 110px;
+    height: 36px;
+    font-size: 10px;
+    gap: 5px;
   }
 }

@@ -2,6 +2,7 @@ import { memo, useEffect, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Zap, Flame, Timer, Trophy, Waves, Ship, Car, Fan } from 'lucide-react';
 import { useGameStore } from '../store/gameStore';
+import { soundManager } from '../utils/AudioSystem';
 
 const ICON_CAR = <Car size={16} />;
 const ICON_FAN = <Fan size={16} />;
@@ -25,6 +26,8 @@ const formatTime = (secs) => {
 };
 
 const handleProximitySwitch = () => {
+  soundManager.init();
+  soundManager.resume();
   const st = useGameStore.getState();
   const prompt = st.nearbyPrompt;
   if (prompt?.kind === 'board_boat' || prompt?.kind === 'board_heli') {
@@ -73,14 +76,33 @@ const ProximityPrompt = memo(function ProximityPrompt() {
   const nearbyPrompt = useGameStore((s) => s.nearbyPrompt);
   if (!nearbyPrompt) return null;
   const isReturn = nearbyPrompt.kind === 'return_car';
+  const icon = isReturn ? ICON_CAR : nearbyPrompt.kind === 'board_heli' ? ICON_FAN : ICON_SHIP;
+
   return (
-    <div className={`proximity-switch-pill ${isReturn ? 'is-car-return' : ''}`}>
-      {isReturn ? ICON_CAR : nearbyPrompt.kind === 'board_heli' ? ICON_FAN : ICON_SHIP}
-      <span className="proximity-prompt-text">Enter in this vehicle</span>
-      <button type="button" className="proximity-enter-btn" onClick={handleProximitySwitch}>
-        ENTER (E)
+    <>
+      {/* Laptop / Desktop: Keyboard text prompt ("Press [E] to Enter / Return to Car") */}
+      <div
+        className={`proximity-switch-pill proximity-desktop-prompt ${isReturn ? 'is-car-return' : ''}`}
+        onClick={handleProximitySwitch}
+        title={isReturn ? 'Press E to Return to Car' : 'Press E to Enter'}
+      >
+        {icon}
+        <span className="proximity-prompt-text">
+          PRESS <kbd className="proximity-key-badge">E</kbd> {isReturn ? 'TO RETURN TO CAR' : 'TO ENTER'}
+        </span>
+      </div>
+
+      {/* Mobile Screen: Dedicated "ENTER" button on the side (above pedals) matching navigation touch buttons */}
+      <button
+        type="button"
+        className="touch-btn proximity-enter-btn proximity-mobile-enter-btn"
+        onClick={handleProximitySwitch}
+        aria-label={isReturn ? 'Return to Car' : 'Enter Vehicle'}
+      >
+        {icon}
+        <span>ENTER</span>
       </button>
-    </div>
+    </>
   );
 });
 
