@@ -1589,11 +1589,11 @@ html, body, #root {
   .proximity-mobile-enter-btn {
     display: inline-flex !important;
     position: absolute;
-    bottom: 210px;
+    bottom: 192px;
     right: 32px;
-    width: 126px;
+    width: 88px;
     height: 38px;
-    padding: 0 12px;
+    padding: 0 10px;
     border-radius: 12px;
     flex-direction: row;
     align-items: center;
@@ -1642,11 +1642,12 @@ html, body, #root {
 
 @media (max-height: 420px) {
   .proximity-mobile-enter-btn {
-    bottom: 195px;
+    bottom: 178px;
     right: 28px;
-    width: 110px;
+    width: 80px;
     height: 36px;
     font-size: 10px;
-    gap: 5px;
+    padding: 0 8px;
+    gap: 4px;
   }
 }
