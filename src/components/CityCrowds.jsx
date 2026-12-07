@@ -432,13 +432,32 @@ function buildWalkingArchetypes(gltf, sharedTimeUniform) {
     // 2. Skin vertices & normals across VAT_FRAMES + 1 (last frame closes loop seamlessly)
     const posAttr = ch.geo.attributes.position;
     const normAttr = ch.geo.attributes.normal;
+    const skinIdxAttr = ch.geo.attributes.skinIndex;
+    const skinWtAttr = ch.geo.attributes.skinWeight;
     const vertCount = posAttr.count;
     const frameStride = vertCount * 3;
 
-    const posArr = posAttr.array;
-    const normArr = normAttr ? normAttr.array : null;
-    const idxArr = ch.geo.attributes.skinIndex.array;
-    const wtArr = ch.geo.attributes.skinWeight.array;
+    // Pre-decode position/normal/skin buffers once so quantized or interleaved GLBs (Meshopt/Draco) skin identically
+    const posArr = new Float32Array(vertCount * 3);
+    const normArr = normAttr ? new Float32Array(vertCount * 3) : null;
+    const idxArr = new Uint16Array(vertCount * 4);
+    const wtArr = new Float32Array(vertCount * 4);
+    for (let v = 0; v < vertCount; v++) {
+      const v3 = v * 3;
+      posArr[v3]     = posAttr.getX(v);
+      posArr[v3 + 1] = posAttr.getY(v);
+      posArr[v3 + 2] = posAttr.getZ(v);
+      if (normArr) {
+        normArr[v3]     = normAttr.getX(v);
+        normArr[v3 + 1] = normAttr.getY(v);
+        normArr[v3 + 2] = normAttr.getZ(v);
+      }
+      const v4 = v * 4;
+      for (let k = 0; k < 4; k++) {
+        idxArr[v4 + k] = skinIdxAttr.getComponent(v, k);
+        wtArr[v4 + k]  = skinWtAttr.getComponent(v, k);
+      }
+    }
 
     const bindMat = ch.mesh.bindMatrix;
     const bindIdentity =
