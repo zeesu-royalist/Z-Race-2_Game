@@ -9,14 +9,14 @@ export const WATER_SURFACE_Y = -4.80;
 export const WATER_BED_Y = -7.60;
 
 export const WATER_ZONE = {
-  minX: 255,
-  maxX: 1320,
-  minZ: -135,
-  maxZ: 240,
-  centerX: 787.5,
-  centerZ: 52.5,
-  width: 1065,
-  depth: 375
+  minX: -1350,
+  maxX: 2150,
+  minZ: -1450,
+  maxZ: 1050,
+  centerX: 400,
+  centerZ: -200,
+  width: 3500,
+  depth: 2500
 };
 
 /**

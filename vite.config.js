@@ -199,8 +199,12 @@ function scanModelFolder({ dirPath, manifestPath, urlPrefix, curatedMap, vehicle
     };
   });
 
+  const nextJson = JSON.stringify(list, null, 2);
   try {
-    fs.writeFileSync(manifestPath, JSON.stringify(list, null, 2));
+    const prevJson = fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, 'utf8') : null;
+    if (prevJson !== nextJson) {
+      fs.writeFileSync(manifestPath, nextJson);
+    }
   } catch (e) {
     console.warn(`Could not write ${path.basename(manifestPath)}:`, e);
   }
@@ -272,7 +276,10 @@ function vehicleAutoScannerPlugin() {
       });
 
       server.watcher.on('all', (event, filePath) => {
-        const matched = sources.find((src) => filePath.startsWith(src.dirPath));
+        if (event === 'addDir' || event === 'unlinkDir') return;
+        const ext = path.extname(filePath).toLowerCase();
+        if (ext !== '.glb' && ext !== '.gltf') return;
+        const matched = sources.find((src) => filePath.startsWith(src.dirPath + path.sep));
         if (matched) {
           console.log(`[AutoScanner] Detected change (${event}):`, path.basename(filePath));
           const updated = scanModelFolder(matched);

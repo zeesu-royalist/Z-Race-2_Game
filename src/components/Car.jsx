@@ -65,6 +65,9 @@ const WALL_HEIGHTS_CAR = [0.85];
 const WALL_HEIGHTS_BOAT = [0.85, 3.0, 4.85];
 const WALL_HEIGHTS_HELI = [1.2, 2.8];
 const PROX_DIST_SQ = 24.0 * 24.0;
+const WATER_RESCUE_DELAY = 0.45;
+const SHORE_SEARCH_RADII = [4, 7, 11, 15, 20, 26, 33, 42];
+const SHORE_ANGLE_STEPS = 16;
 
 function collectNearbyColliders(px, pz, radius, out) {
   out.length = 0;
@@ -97,6 +100,75 @@ function findGroundY(x, y, z, originOffsetY, farDist, maxStepY, m, colliders, ou
     }
   }
   return null;
+}
+
+function isDryLandSpot(x, z, m) {
+  m.rayOrigin.set(x, 35.0, z);
+  m.raycaster.set(m.rayOrigin, DOWN_VEC);
+  m.raycaster.far = 42.0;
+  m.groundHits.length = 0;
+  m.raycaster.intersectObjects(m.shoreColliders, false, m.groundHits);
+  if (m.groundHits.length === 0) return null;
+
+  const h = m.groundHits[0];
+  if (h.point.y < WATER_SURFACE_Y + 0.55 || h.point.y > 2.6) return null;
+  const rawN = h.normal || h.face?.normal;
+  if (!rawN) return null;
+  m.tmpNorm.copy(rawN).transformDirection(h.object.matrixWorld);
+  if (m.tmpNorm.y < 0 && h.object.material?.side === THREE.DoubleSide) m.tmpNorm.negate();
+  if (m.tmpNorm.y < 0.85) return null;
+  const objName = (h.object.name || '').toLowerCase();
+  const matName = (h.object.material?.name || '').toLowerCase();
+  if (objName.includes('qiang') || objName.includes('tiezhalan') || matName.includes('qiang') || matName.includes('tiezhalan')) {
+    return null;
+  }
+  return h.point.y;
+}
+
+function findNearestSafeShore(cx, cz, m, outPos) {
+  if (cityColliders.length === 0) return false;
+  collectNearbyColliders(cx, cz, 46.0, m.shoreColliders);
+  if (m.shoreColliders.length === 0) return false;
+
+  for (let ri = 0; ri < SHORE_SEARCH_RADII.length; ri++) {
+    const r = SHORE_SEARCH_RADII[ri];
+    for (let ai = 0; ai < SHORE_ANGLE_STEPS; ai++) {
+      const ang = (ai / SHORE_ANGLE_STEPS) * Math.PI * 2;
+      const px = cx + Math.sin(ang) * r;
+      const pz = cz + Math.cos(ang) * r;
+      const cy = isDryLandSpot(px, pz, m);
+      if (cy === null) continue;
+
+      // Ensure full car footprint sits on flat dry land (prevents edge-hanging or bridge rails)
+      const y1 = isDryLandSpot(px + 1.7, pz, m);
+      if (y1 === null || Math.abs(y1 - cy) > 0.35) continue;
+      const y2 = isDryLandSpot(px - 1.7, pz, m);
+      if (y2 === null || Math.abs(y2 - cy) > 0.35) continue;
+      const y3 = isDryLandSpot(px, pz + 1.7, m);
+      if (y3 === null || Math.abs(y3 - cy) > 0.35) continue;
+      const y4 = isDryLandSpot(px, pz - 1.7, m);
+      if (y4 === null || Math.abs(y4 - cy) > 0.35) continue;
+
+      // Avoid spawning directly on top of a rival car
+      let blockedByRival = false;
+      for (let k = 0; k < rivalCarsSim.length; k++) {
+        const rv = rivalCarsSim[k];
+        const rdx = px - rv.x;
+        const rdz = pz - rv.z;
+        if (rdx * rdx + rdz * rdz < 20.25) {
+          blockedByRival = true;
+          break;
+        }
+      }
+      if (blockedByRival) continue;
+
+      outPos[0] = px;
+      outPos[1] = cy + 0.18;
+      outPos[2] = pz;
+      return true;
+    }
+  }
+  return false;
 }
 
 function applyWaveTilt(s, elapsed, rotSin, rotCos, mult, pitchBias, rollBias, rate, dt, m) {
@@ -145,7 +217,8 @@ export function Car() {
       isNitroActive: false,
       nitroCooldown: 0,
       nitroLocked: false,
-      isInWater: false
+      isInWater: false,
+      waterTime: 0
     };
   }
 
@@ -162,7 +235,9 @@ export function Car() {
       checkDir: new THREE.Vector3(),
       groundHits: [],
       wallHits: [],
-      nearColliders: []
+      nearColliders: [],
+      shoreColliders: [],
+      shorePos: [0, 0, 0]
     };
   }
 
@@ -208,6 +283,7 @@ export function Car() {
     s.isDrifting = false;
     s.isGrounded = true;
     s.isInWater = false;
+    s.waterTime = 0;
     s.currentGear = 1;
     s.rpm = 900;
     useGameStore.setState({ isInWater: false });
@@ -574,12 +650,30 @@ export function Car() {
         }
 
         if (s.isInWater) {
+          s.waterTime += dt;
           s.speed *= Math.exp(-2.8 * dt);
           const maxWaterSpd = s.position.y < waterY - 0.65 ? 8.0 : 14.0;
           if (s.speed > maxWaterSpd) s.speed = maxWaterSpd;
           else if (s.speed < -6.0) s.speed = -6.0;
           applyWaveTilt(s, elapsed, rotSin, rotCos, 1.4, 0, 0, 5.0, dt, m);
+
+          if (s.waterTime >= WATER_RESCUE_DELAY) {
+            const fallX = s.position.x;
+            const fallZ = s.position.z;
+            if (findNearestSafeShore(fallX, fallZ, m, m.shorePos)) {
+              const awayRot = Math.atan2(m.shorePos[0] - fallX, m.shorePos[2] - fallZ);
+              placeCarAt(m.shorePos[0], m.shorePos[1], m.shorePos[2], awayRot);
+            } else if (lastDryPoseRef.current.valid) {
+              const dry = lastDryPoseRef.current;
+              placeCarAt(dry.pos[0], dry.pos[1] + 0.15, dry.pos[2], dry.rotY);
+            } else if (fallX > 330) {
+              placeCarAt(SPAWN_POS.x, SPAWN_POS.y, SPAWN_POS.z, SPAWN_ROT_Y);
+            } else {
+              placeCarAt(-3.0, 0.3, 10.0, 0);
+            }
+          }
         } else {
+          s.waterTime = 0;
           s.roll = THREE.MathUtils.lerp(s.roll, 0, Math.min(1, 8.0 * dt));
         }
       }
@@ -627,11 +721,11 @@ export function Car() {
       }
     }
 
-    // Open-world boundaries
-    const minX = isBoat ? 342 : -750;
-    const maxX = isBoat ? WATER_ZONE.maxX - 12 : 1380;
-    const minZ = isBoat ? WATER_ZONE.minZ + 12 : -850;
-    const maxZ = isBoat ? WATER_ZONE.maxZ - 12 : 350;
+    // Open-world boundaries (boats can sail 360 degrees around both city islands)
+    const minX = isBoat ? WATER_ZONE.minX + 60 : -750;
+    const maxX = isBoat ? WATER_ZONE.maxX - 60 : 1450;
+    const minZ = isBoat ? WATER_ZONE.minZ + 60 : -850;
+    const maxZ = isBoat ? WATER_ZONE.maxZ - 60 : 450;
     if (s.position.x < minX) { s.position.x = minX + 1; s.speed = 0; }
     if (s.position.x > maxX) { s.position.x = maxX - 1; s.speed = 0; }
     if (s.position.z < minZ) { s.position.z = minZ + 1; s.speed = 0; }
@@ -672,8 +766,8 @@ export function Car() {
       carGroup.current.rotation.set(s.pitch, s.rotationY, s.roll, 'YXZ');
     }
 
-    // Record last safe dry shoreline / road position for clean shore car-parking
-    if (!isBoat && !s.isInWater && s.isGrounded && s.position.y > WATER_SURFACE_Y + 0.14) {
+    // Record last safe dry shoreline / road position for clean shore car-parking & water fallback
+    if (!isBoat && !s.isInWater && s.isGrounded && s.position.y > WATER_SURFACE_Y + 0.65) {
       lastDryPoseRef.current.pos[0] = s.position.x;
       lastDryPoseRef.current.pos[1] = s.position.y;
       lastDryPoseRef.current.pos[2] = s.position.z;

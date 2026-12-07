@@ -35,7 +35,7 @@ const WATERFRONT_DOCKS = [
 
 const WATER_COLORS = {
   day: ['#0b6d87', '#053545'],
-  sunset: ['#0e4c63', '#1a2d3a'],
+  sunset: ['#176c8a', '#123e52'],
   night: ['#062133', '#031524']
 };
 
@@ -173,6 +173,80 @@ function createHarborMaterials() {
   const bridgeBump = configureTex(asphalt.bumpMap.clone(), 1, 8, true, false);
   const bridgeAsphalt = new THREE.MeshStandardMaterial({ map: bridgeMap, bumpMap: bridgeBump, bumpScale: 0.04, roughness: 0.88, metalness: 0.05 });
 
+  // Natural multi-octave earth, grass & gravel ground material for West City open terrain
+  const makeNaturalGround = (repeat, baseGrass, baseEarth, bumpScale) => {
+    const sz = 256;
+    const c = document.createElement('canvas');
+    const b = document.createElement('canvas');
+    c.width = c.height = b.width = b.height = sz;
+    const ctx = c.getContext('2d');
+    const bctx = b.getContext('2d');
+    const cImg = ctx.createImageData(sz, sz);
+    const bImg = bctx.createImageData(sz, sz);
+    const cd = cImg.data;
+    const bd = bImg.data;
+    const TAU = Math.PI * 2;
+    const sin2 = new Float32Array(sz), cos2 = new Float32Array(sz);
+    const sin3 = new Float32Array(sz), cos3 = new Float32Array(sz);
+    const sin4 = new Float32Array(sz), cos4 = new Float32Array(sz);
+    const sin5 = new Float32Array(sz), cos5 = new Float32Array(sz);
+    const sin6 = new Float32Array(sz), cos6 = new Float32Array(sz);
+    const sin9 = new Float32Array(sz), cos9 = new Float32Array(sz);
+    const sin11 = new Float32Array(sz), cos11 = new Float32Array(sz);
+    const sin13 = new Float32Array(sz), cos13 = new Float32Array(sz);
+    for (let k = 0; k < sz; k++) {
+      const a = (k / sz) * TAU;
+      sin2[k] = Math.sin(a * 2); cos2[k] = Math.cos(a * 2);
+      sin3[k] = Math.sin(a * 3); cos3[k] = Math.cos(a * 3);
+      sin4[k] = Math.sin(a * 4); cos4[k] = Math.cos(a * 4);
+      sin5[k] = Math.sin(a * 5); cos5[k] = Math.cos(a * 5);
+      sin6[k] = Math.sin(a * 6); cos6[k] = Math.cos(a * 6);
+      sin9[k] = Math.sin(a * 9); cos9[k] = Math.cos(a * 9);
+      sin11[k] = Math.sin(a * 11); cos11[k] = Math.cos(a * 11);
+      sin13[k] = Math.sin(a * 13); cos13[k] = Math.cos(a * 13);
+    }
+
+    for (let y = 0; y < sz; y++) {
+      const s2y = sin2[y], c2y = cos2[y];
+      const s3y = sin3[y], c3y = cos3[y];
+      const s6y = sin6[y], c6y = cos6[y];
+      const s9y = sin9[y], c9y = cos9[y];
+      const s11y = sin11[y], c11y = cos11[y];
+      for (let x = 0; x < sz; x++) {
+        // Periodic seamless multi-octave terrain waves via LUTs (0 trig calls inside inner loop)
+        const n1 = (sin2[x] * c2y + cos2[x] * s2y) * 0.5 + (cos3[x] * s3y - sin2[x] * c3y) * 0.5;
+        const n2 = (sin5[x] * c3y + cos5[x] * s3y) * 0.35 + (cos4[x] * c6y + sin4[x] * s6y) * 0.35;
+        const n3 = (sin11[x] * c9y - cos11[x] * s9y) * 0.2 + (cos13[x] * c11y - sin13[x] * s11y) * 0.2;
+        const grain = (rand() - 0.5) * 22;
+
+        const blend = Math.max(0, Math.min(1, 0.52 + n1 * 0.28 + n2 * 0.16 + n3 * 0.10));
+        const inv = 1 - blend;
+        const idx = (y * sz + x) * 4;
+
+        cd[idx]     = Math.max(0, Math.min(255, baseGrass[0] * blend + baseEarth[0] * inv + grain));
+        cd[idx + 1] = Math.max(0, Math.min(255, baseGrass[1] * blend + baseEarth[1] * inv + grain));
+        cd[idx + 2] = Math.max(0, Math.min(255, baseGrass[2] * blend + baseEarth[2] * inv + grain * 0.8));
+        cd[idx + 3] = 255;
+
+        const bv = Math.max(0, Math.min(255, 128 + n2 * 45 + n3 * 30 + grain * 1.6));
+        bd[idx] = bd[idx + 1] = bd[idx + 2] = bv;
+        bd[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(cImg, 0, 0);
+    bctx.putImageData(bImg, 0, 0);
+
+    const map = configureTex(new THREE.CanvasTexture(c), repeat[0], repeat[1], false, true);
+    const bumpMap = configureTex(new THREE.CanvasTexture(b), repeat[0], repeat[1], false, false);
+    return new THREE.MeshStandardMaterial({ map, bumpMap, bumpScale, roughness: 0.94, metalness: 0.02 });
+  };
+
+  const westFloor = makeNaturalGround([14, 14], [92, 114, 72], [122, 110, 88], 0.08);
+  const riverbed = makeNaturalGround([72, 54], [48, 78, 76], [76, 92, 78], 0.05);
+  const beachSand = makeNaturalGround([2, 3], [218, 194, 146], [202, 174, 124], 0.07);
+  beachSand.vertexColors = true;
+  beachSand.roughness = 0.90;
+
   return {
     asphalt,
     bridgeAsphalt,
@@ -182,8 +256,9 @@ function createHarborMaterials() {
     guardrail: new THREE.MeshStandardMaterial({ color: '#9ca4ae', roughness: 0.42, metalness: 0.68 }),
     iron: new THREE.MeshStandardMaterial({ color: '#242930', roughness: 0.52, metalness: 0.65 }),
     rubber: new THREE.MeshStandardMaterial({ color: '#171a1f', roughness: 0.94, metalness: 0.04 }),
-    westFloor: new THREE.MeshStandardMaterial({ color: '#11161d', roughness: 0.88, metalness: 0.12 }),
-    riverbed: new THREE.MeshStandardMaterial({ color: '#13222b', roughness: 0.95, metalness: 0.05 })
+    westFloor,
+    riverbed,
+    beachSand
   };
 }
 
@@ -209,8 +284,8 @@ function createHarborGeometries() {
     bumper: get('b:bumper', () => new THREE.BoxGeometry(2.6, 0.36, 0.26)),
     guardPost: get('b:post', () => new THREE.BoxGeometry(0.11, 0.68, 0.11)),
     viaductPillar: get('b:pillar', () => new THREE.BoxGeometry(2.4, 8.6, 1.5)),
-    westFloor: get('p:west', () => new THREE.PlaneGeometry(920, 960)),
-    riverbed: get('p:bed', () => new THREE.PlaneGeometry(3200, 2200)),
+    westFloor: get('p:west', () => new THREE.PlaneGeometry(824, 860)),
+    riverbed: get('p:bed', () => new THREE.PlaneGeometry(WATER_ZONE.width, WATER_ZONE.depth)),
     dispose: () => {
       for (let i = 0; i < list.length; i++) list[i].dispose();
     }
@@ -347,9 +422,382 @@ function createWaterRippleTexture() {
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(36, 16);
+  tex.repeat.set(115, 82);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
+}
+
+function colorForBeachHeight(y, out) {
+  if (y >= -0.25) {
+    out[0] = 0.46; out[1] = 0.55; out[2] = 0.36; // coastal turf
+  } else if (y >= -1.0) {
+    const t = (y - (-0.25)) / -0.75;
+    out[0] = 0.46 + (0.96 - 0.46) * t;
+    out[1] = 0.55 + (0.89 - 0.55) * t;
+    out[2] = 0.36 + (0.68 - 0.36) * t;
+  } else if (y >= -4.2) {
+    const t = (y - (-1.0)) / -3.2;
+    out[0] = 0.96 + (0.92 - 0.96) * t;
+    out[1] = 0.89 + (0.83 - 0.89) * t;
+    out[2] = 0.68 + (0.62 - 0.68) * t; // sunlit golden beach sand
+  } else if (y >= -5.2) {
+    const t = (y - (-4.2)) / -1.0;
+    out[0] = 0.92 + (0.62 - 0.92) * t;
+    out[1] = 0.83 + (0.54 - 0.83) * t;
+    out[2] = 0.62 + (0.40 - 0.62) * t; // wet shoreline tide sand
+  } else {
+    const t = Math.min(1, (y - (-5.2)) / -2.45);
+    out[0] = 0.62 + (0.34 - 0.62) * t;
+    out[1] = 0.54 + (0.52 - 0.54) * t;
+    out[2] = 0.40 + (0.49 - 0.40) * t; // shallow submerged sandy seabed
+  }
+}
+
+/**
+ * Generates realistic sloping 3D sandy island beaches + shoreline surf foam ribbon
+ * around West City, Paris's ocean-facing coastline, and scenic ocean sandbars.
+ */
+function buildCoastalBeaches() {
+  const ringT = [0.0, 0.16, 0.36, 0.58, 0.74, 1.0];
+  const baseOffs = [-4, 10, 26, 44, 58, 84];
+  const vA = new THREE.Vector3(), vB = new THREE.Vector3(), vC = new THREE.Vector3();
+  const e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), cr = new THREE.Vector3();
+  const colTmp = [0, 0, 0];
+
+  const pos = [];
+  const uvs = [];
+  const cols = [];
+  const idx = [];
+  const surfPos = [];
+  const surfUv = [];
+  const surfIdx = [];
+
+  const pushTriUp = (arr, verts, a, b, c) => {
+    vA.set(verts[a * 3], verts[a * 3 + 1], verts[a * 3 + 2]);
+    vB.set(verts[b * 3], verts[b * 3 + 1], verts[b * 3 + 2]);
+    vC.set(verts[c * 3], verts[c * 3 + 1], verts[c * 3 + 2]);
+    e1.subVectors(vB, vA);
+    e2.subVectors(vC, vA);
+    cr.crossVectors(e1, e2);
+    if (cr.y >= 0) arr.push(a, b, c);
+    else arr.push(a, c, b);
+  };
+
+  const pushStrip = (samples, closed) => {
+    const n = samples.length;
+    const rings = ringT.length;
+    const baseV = pos.length / 3;
+    const surfBaseV = surfPos.length / 3;
+
+    let cumDist = 0;
+    for (let i = 0; i < n; i++) {
+      const s = samples[i];
+      if (i > 0) cumDist += Math.hypot(s.x - samples[i - 1].x, s.z - samples[i - 1].z);
+
+      const u = cumDist / 26;
+      const wScale = s.wScale ?? 1.0;
+      const topY = s.topY ?? -0.06;
+      const endFade = s.endFade ?? 1.0;
+      const startY = topY * endFade + WATER_BED_Y * (1 - endFade);
+      const drop = startY - (WATER_BED_Y - 0.05);
+
+      let waterOff = baseOffs[4] * wScale;
+      for (let j = 0; j < rings; j++) {
+        const d = baseOffs[j] * wScale;
+        const y = startY - drop * ringT[j];
+        pos.push(s.x + s.nx * d, y, s.z + s.nz * d);
+        uvs.push(u, j / (rings - 1));
+        colorForBeachHeight(y, colTmp);
+        cols.push(colTmp[0], colTmp[1], colTmp[2]);
+
+        // Interpolate exact waterline distance for the surf foam ribbon
+        if (j > 0) {
+          const prevY = startY - drop * ringT[j - 1];
+          if (prevY >= WATER_SURFACE_Y && y <= WATER_SURFACE_Y && prevY !== y) {
+            const f = (prevY - WATER_SURFACE_Y) / (prevY - y);
+            const prevD = baseOffs[j - 1] * wScale;
+            waterOff = prevD + (d - prevD) * f;
+          }
+        }
+      }
+
+      const surfIn = Math.max(0, waterOff - 4 * wScale);
+      const surfOut = waterOff + 11 * wScale;
+      const sy = WATER_SURFACE_Y + 0.14;
+      surfPos.push(s.x + s.nx * surfIn, sy, s.z + s.nz * surfIn);
+      surfPos.push(s.x + s.nx * surfOut, sy - 0.04, s.z + s.nz * surfOut);
+      surfUv.push(cumDist / 20, 0, cumDist / 20, 1);
+    }
+
+    const segs = closed ? n : n - 1;
+    for (let i = 0; i < segs; i++) {
+      const iNext = (i + 1) % n;
+      for (let j = 0; j < rings - 1; j++) {
+        const a = baseV + i * rings + j;
+        const b = baseV + i * rings + j + 1;
+        const c = baseV + iNext * rings + j;
+        const d = baseV + iNext * rings + j + 1;
+        pushTriUp(idx, pos, a, b, c);
+        pushTriUp(idx, pos, b, d, c);
+      }
+
+      const sa = surfBaseV + i * 2;
+      const sb = surfBaseV + i * 2 + 1;
+      const sc = surfBaseV + iNext * 2;
+      const sd = surfBaseV + iNext * 2 + 1;
+      pushTriUp(surfIdx, surfPos, sa, sb, sc);
+      pushTriUp(surfIdx, surfPos, sb, sd, sc);
+    }
+  };
+
+  // Helper to sample a smooth open Catmull-Rom coastline with exact edge topY and outward normals
+  const sampleCoastArc = (ctrlWithY, segCount, interiorX, interiorZ, maxScale = 0.92) => {
+    const pts = ctrlWithY.map(([x, z, y]) => new THREE.Vector3(x, y, z));
+    const curve = new THREE.CatmullRomCurve3(pts, false, 'centripetal');
+    const samples = [];
+    for (let i = 0; i <= segCount; i++) {
+      const t = i / segCount;
+      const p = curve.getPointAt(t);
+      const tg = curve.getTangentAt(t);
+      let nx = tg.z;
+      let nz = -tg.x;
+      const len = Math.hypot(nx, nz) || 1;
+      nx /= len;
+      nz /= len;
+      if (nx * (p.x - interiorX) + nz * (p.z - interiorZ) < 0) {
+        nx = -nx;
+        nz = -nz;
+      }
+      const edgeFade = Math.min(1, i / 4, (segCount - i) / 4);
+      const wScale = maxScale * (0.88 + 0.14 * Math.sin(t * Math.PI * 8)) * (0.45 + 0.55 * edgeFade);
+      samples.push({ x: p.x, z: p.z, nx, nz, topY: p.y, wScale, endFade: 0.3 + 0.7 * edgeFade });
+    }
+    return samples;
+  };
+
+  // 1. West City Island closed rounded coastline (X: [-551..273], Z: [-666..194])
+  {
+    const x0 = -551, x1 = 273, z0 = -666, z1 = 194, rad = 36;
+    const cx0 = x0 + rad, cx1 = x1 - rad, cz0 = z0 + rad, cz1 = z1 - rad;
+    const anchors = [
+      [cx0, z0], [cx1, z0], [x1, cz0], [x1, cz1],
+      [cx1, z1], [cx0, z1], [x0, cz1], [x0, cz0]
+    ];
+    const pts = [];
+    const addLine = (ax, az, bx, bz, steps) => {
+      for (let k = 0; k < steps; k++) {
+        const t = k / steps;
+        pts.push([ax + (bx - ax) * t, az + (bz - az) * t]);
+      }
+    };
+    const addArc = (cx, cz, a0, a1, steps) => {
+      for (let k = 0; k < steps; k++) {
+        const a = a0 + ((a1 - a0) * k) / steps;
+        pts.push([cx + Math.cos(a) * rad, cz + Math.sin(a) * rad]);
+      }
+    };
+    addLine(anchors[0][0], anchors[0][1], anchors[1][0], anchors[1][1], 36);
+    addArc(cx1, cz0, -Math.PI / 2, 0, 8);
+    addLine(anchors[2][0], anchors[2][1], anchors[3][0], anchors[3][1], 38);
+    addArc(cx1, cz1, 0, Math.PI / 2, 8);
+    addLine(anchors[4][0], anchors[4][1], anchors[5][0], anchors[5][1], 36);
+    addArc(cx0, cz1, Math.PI / 2, Math.PI, 8);
+    addLine(anchors[6][0], anchors[6][1], anchors[7][0], anchors[7][1], 38);
+    addArc(cx0, cz0, Math.PI, Math.PI * 1.5, 8);
+
+    const n = pts.length;
+    const samples = pts.map(([x, z], i) => {
+      const prev = pts[(i - 1 + n) % n];
+      const next = pts[(i + 1) % n];
+      const tx = next[0] - prev[0];
+      const tz = next[1] - prev[1];
+      const len = Math.hypot(tx, tz) || 1;
+      let nx = tz / len;
+      let nz = -tx / len;
+      if (nx * (x - (-139)) + nz * (z - (-236)) < 0) {
+        nx = -nx;
+        nz = -nz;
+      }
+      const ang = (i / n) * Math.PI * 2;
+      let wScale = 1.0 + 0.18 * Math.sin(ang * 7) + 0.10 * Math.cos(ang * 13);
+      // Keep East shoreline narrow near the river channel & bridge (X > 240, Z > -130) so Paris & bridge stay clear
+      if (x > 240 && z > -135) {
+        wScale = Math.min(wScale, 0.44);
+        if (z > -92 && z < -8) {
+          const dBridge = Math.abs(z - BRIDGE_Z) / 42;
+          wScale *= Math.max(0.28, dBridge * dBridge);
+        }
+      }
+      return { x, z, nx, nz, topY: -0.06, wScale };
+    });
+    pushStrip(samples, true);
+  }
+
+  // 2. Paris North-West, North & East verified coastline (eliminates all gaps and matches exact edgeY)
+  pushStrip(
+    sampleCoastArc(
+      [
+        [352, -132, -0.02],
+        [356, -220, -0.02],
+        [360, -305, -0.02],
+        [346, -345, -0.02],
+        [368, -405, -0.02],
+        [375, -475, -0.02],
+        [378, -514, -0.05],
+        [462, -512, -0.28],
+        [578, -490, -0.62],
+        [692, -450, -1.10],
+        [792, -410, -1.56],
+        [882, -370, -2.02],
+        [975, -330, -2.32],
+        [1075, -290, -2.35],
+        [1175, -250, -2.35],
+        [1275, -210, -2.35],
+        [1290, -188, -2.24],
+        [1265, -150, -1.84],
+        [1240, -110, -1.44],
+        [1215, -70, -1.04],
+        [1190, -30, -0.64],
+        [1168, 12, -0.22]
+      ],
+      110,
+      815,
+      -200,
+      0.85
+    ),
+    false
+  );
+
+  // 3. Paris South-West bayfront beach (stops cleanly clear of west-marina bridge & south-bay dock)
+  pushStrip(
+    sampleCoastArc(
+      [
+        [344, -22, -0.02],
+        [342, 18, -0.02],
+        [350, 48, -0.02],
+        [470, 70, -0.02],
+        [590, 90, -0.02],
+        [710, 110, -0.02]
+      ],
+      40,
+      740,
+      -40,
+      0.46
+    ),
+    false
+  );
+
+  // 4. Paris South-East bayfront beach (smoothly meets shallow slope East of south-bay dock)
+  pushStrip(
+    sampleCoastArc(
+      [
+        [832, 130, -0.14],
+        [940, 150, -1.18],
+        [1045, 170, -2.20],
+        [1082, 150, -1.62],
+        [1110, 110, -0.34]
+      ],
+      32,
+      850,
+      -40,
+      0.58
+    ),
+    false
+  );
+
+  // 5. Scenic open-ocean sandy islets (far from shipping lanes & docks)
+  const islets = [
+    { cx: -860, cz: 330, rx: 52, rz: 42 },
+    { cx: 1580, cz: 290, rx: 60, rz: 48 }
+  ];
+  for (const isl of islets) {
+    const segs = 32;
+    const samples = [];
+    for (let i = 0; i < segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      const wobble = 1.0 + 0.16 * Math.sin(a * 3) + 0.08 * Math.cos(a * 5);
+      const x = isl.cx + Math.cos(a) * isl.rx * wobble;
+      const z = isl.cz + Math.sin(a) * isl.rz * wobble;
+      samples.push({ x, z, nx: Math.cos(a), nz: Math.sin(a), topY: -0.06, wScale: 0.72 });
+    }
+    pushStrip(samples, true);
+
+    const crownBase = pos.length / 3;
+    pos.push(isl.cx, 1.35, isl.cz);
+    uvs.push(0.5, 0.5);
+    cols.push(0.45, 0.56, 0.35);
+    for (let i = 0; i < segs; i++) {
+      const s = samples[i];
+      const d = baseOffs[0] * s.wScale;
+      pos.push(s.x + s.nx * d, -0.06, s.z + s.nz * d);
+      uvs.push(0.5 + Math.cos((i / segs) * Math.PI * 2) * 0.5, 0.5 + Math.sin((i / segs) * Math.PI * 2) * 0.5);
+      cols.push(0.46, 0.55, 0.36);
+    }
+    for (let i = 0; i < segs; i++) {
+      const next = (i + 1) % segs;
+      idx.push(crownBase, crownBase + 1 + next, crownBase + 1 + i);
+    }
+  }
+
+  const beachGeo = new THREE.BufferGeometry();
+  beachGeo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  beachGeo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  beachGeo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+  beachGeo.setIndex(idx);
+  beachGeo.computeVertexNormals();
+  beachGeo.computeBoundingBox();
+  beachGeo.computeBoundingSphere();
+
+  const surfGeo = new THREE.BufferGeometry();
+  surfGeo.setAttribute('position', new THREE.Float32BufferAttribute(surfPos, 3));
+  surfGeo.setAttribute('uv', new THREE.Float32BufferAttribute(surfUv, 2));
+  surfGeo.setIndex(surfIdx);
+  surfGeo.computeBoundingSphere();
+
+  return { beachGeo, surfGeo };
+}
+
+function createSurfMaterial() {
+  if (typeof document === 'undefined') {
+    return { mat: new THREE.MeshBasicMaterial({ color: '#e6f7ff', transparent: true, opacity: 0.4 }), tex: null };
+  }
+  const w = 128, h = 64;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 0, h);
+  g.addColorStop(0.0, 'rgba(235, 250, 255, 0.0)');
+  g.addColorStop(0.25, 'rgba(245, 252, 255, 0.72)');
+  g.addColorStop(0.55, 'rgba(180, 238, 245, 0.35)');
+  g.addColorStop(1.0, 'rgba(120, 210, 225, 0.0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle frothy wave streaks along shoreline
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+  for (let i = 0; i < 18; i++) {
+    const x = (i * 29) % w;
+    const y = 14 + (i % 4) * 5;
+    ctx.beginPath();
+    ctx.ellipse(x, y, 10 + (i % 3) * 4, 2.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+
+  const mat = new THREE.MeshBasicMaterial({
+    map: tex,
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    opacity: 0.48
+  });
+  return { mat, tex };
 }
 
 /**
@@ -362,7 +810,7 @@ function AnimatedRiverWater() {
 
   const water = useMemo(() => {
     const texture = createWaterRippleTexture();
-    const geometry = new THREE.PlaneGeometry(WATER_ZONE.width, WATER_ZONE.depth, 76, 32);
+    const geometry = new THREE.PlaneGeometry(WATER_ZONE.width, WATER_ZONE.depth, 120, 90);
     const uniforms = {
       uWaterTime: { value: 0 },
       uCenterX: { value: WATER_ZONE.centerX },
@@ -376,11 +824,11 @@ function AnimatedRiverWater() {
       map: texture,
       bumpMap: texture,
       bumpScale: 0.18,
-      roughness: 0.11,
-      metalness: 0.48,
+      roughness: 0.09,
+      metalness: 0.52,
       transparent: true,
-      opacity: 0.80,
-      envMapIntensity: 1.6
+      opacity: 0.82,
+      envMapIntensity: 1.75
     });
     material.customProgramCacheKey = () => 'zrace-river-water-v1';
     material.onBeforeCompile = (shader) => {
@@ -447,6 +895,7 @@ function AnimatedRiverWater() {
       rotation={[-Math.PI / 2, 0, 0]}
       geometry={water.geometry}
       material={water.material}
+      renderOrder={1}
       receiveShadow
     />
   );
@@ -529,6 +978,8 @@ export function CityMap() {
   const [{ scene }, { scene: parisScene }] = useGLTF(CITY_MODEL_URLS);
   const harborMats = useMemo(() => createHarborMaterials(), []);
   const geos = useMemo(() => createHarborGeometries(), []);
+  const coastal = useMemo(() => buildCoastalBeaches(), []);
+  const surf = useMemo(() => createSurfMaterial(), []);
 
   const guardPostCount = useMemo(
     () => WATERFRONT_DOCKS.reduce((sum, d) => sum + 2 * Math.max(2, Math.floor((d.rampLen - 3.6) / 3.8)), 0),
@@ -540,6 +991,8 @@ export function CityMap() {
   const bridgeGroupRef = useRef();
   const westFloorRef = useRef();
   const riverbedRef = useRef();
+  const coastalBeachRef = useRef();
+  const coastalSurfRef = useRef();
   const bridgeDeckRef = useRef();
   const bridgeRailLeftRef = useRef();
   const bridgeRailRightRef = useRef();
@@ -571,6 +1024,7 @@ export function CityMap() {
       bridgeRailLeftRef.current,
       bridgeRailRightRef.current,
       westFloorRef.current,
+      coastalBeachRef.current,
       riverbedRef.current
     ];
 
@@ -611,8 +1065,21 @@ export function CityMap() {
         m.dispose();
       });
       geos.dispose();
+      coastal.beachGeo.dispose();
+      coastal.surfGeo.dispose();
+      surf.tex?.dispose();
+      surf.mat.dispose();
     };
-  }, [harborMats, geos]);
+  }, [harborMats, geos, coastal, surf]);
+
+  useFrame(({ clock }) => {
+    const t = clock.getElapsedTime();
+    if (surf.mat) surf.mat.opacity = 0.36 + 0.16 * Math.sin(t * 1.6);
+    if (surf.tex) surf.tex.offset.x = (t * 0.03) % 1;
+    if (coastalSurfRef.current) {
+      coastalSurfRef.current.position.y = Math.sin(t * 1.45) * 0.06;
+    }
+  });
 
   return (
     <group>
@@ -647,8 +1114,11 @@ export function CityMap() {
 
       <AnimatedRiverWater />
 
-      <mesh ref={westFloorRef} position={[-135, -0.06, -236]} rotation={[-Math.PI / 2, 0, 0]} geometry={geos.westFloor} material={harborMats.westFloor} receiveShadow />
-      <mesh ref={riverbedRef} position={[380, WATER_BED_Y, -240]} rotation={[-Math.PI / 2, 0, 0]} geometry={geos.riverbed} material={harborMats.riverbed} receiveShadow />
+      <mesh ref={coastalBeachRef} geometry={coastal.beachGeo} material={harborMats.beachSand} receiveShadow />
+      <mesh ref={coastalSurfRef} geometry={coastal.surfGeo} material={surf.mat} renderOrder={2} />
+
+      <mesh ref={westFloorRef} position={[-139, -0.06, -236]} rotation={[-Math.PI / 2, 0, 0]} geometry={geos.westFloor} material={harborMats.westFloor} receiveShadow />
+      <mesh ref={riverbedRef} position={[WATER_ZONE.centerX, WATER_BED_Y, WATER_ZONE.centerZ]} rotation={[-Math.PI / 2, 0, 0]} geometry={geos.riverbed} material={harborMats.riverbed} receiveShadow />
     </group>
   );
 }

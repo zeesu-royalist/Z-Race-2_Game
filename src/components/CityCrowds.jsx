@@ -1,19 +1,29 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useGLTF } from '@react-three/drei';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { cityColliders } from './CityMap';
+import { useGameStore } from '../store/gameStore';
 
-const NPC_MODEL_URL = '/npc/group_of_people.glb';
+const NPC_MODEL_URL = '/npc/just_people.glb';
 
-// Full-city New City (Paris) pedestrian plazas, promenades, boulevards, and parks
+// Uniform scale converting raw Populate export (~3.4–3.75m) into realistic human heights (~1.62–1.79m)
+const HUMAN_NORM_SCALE = 0.478;
+const VAT_FRAMES = 32;
+const WALK_ACTIVE_RADIUS_SQ = 175 * 175;
+const GPU_CULL_RADIUS_SQ = 185 * 185;
+const SHADOW_CULL_RADIUS_SQ = 150 * 150;
+const CAR_AVOID_RADIUS = 5.5;
+const CAR_AVOID_RADIUS_SQ = CAR_AVOID_RADIUS * CAR_AVOID_RADIUS;
+
+// Full-city Paris pedestrian plazas, promenades, boulevards, and parks
 const PARIS_CROWD_ZONES = [
-  { x0: 388, x1: 535, z0: -34, z1: 36, count: 120, walkRatio: 0.42 },     // West Entry Plaza & Waterfront Promenade
-  { x0: 535, x1: 845, z0: -40, z1: 78, count: 210, walkRatio: 0.44 },     // Eiffel Champ-de-Mars Plaza & Gardens
-  { x0: 410, x1: 1020, z0: -175, z1: -58, count: 145, walkRatio: 0.48 },  // Central Boulevards & Louvre Courtyards
-  { x0: 420, x1: 1060, z0: -380, z1: -175, count: 110, walkRatio: 0.46 }, // Northern Historic Quarter & Track Sidewalks
-  { x0: 845, x1: 1160, z0: -155, z1: 55, count: 90, walkRatio: 0.40 },    // East Paris Plazas & Bayfront
-  { x0: 640, x1: 980, z0: 76, z1: 108, count: 45, walkRatio: 0.45 }       // South Frigate Bay Esplanade
+  { x0: 388, x1: 535, z0: -34, z1: 36, count: 78 },      // West Entry Plaza & Waterfront Promenade
+  { x0: 535, x1: 845, z0: -40, z1: 78, count: 140 },     // Eiffel Champ-de-Mars Plaza & Gardens
+  { x0: 410, x1: 1020, z0: -175, z1: -58, count: 96 },   // Central Boulevards & Louvre Courtyards
+  { x0: 420, x1: 1060, z0: -380, z1: -175, count: 74 },  // Northern Historic Quarter & Track Sidewalks
+  { x0: 845, x1: 1160, z0: -155, z1: 55, count: 60 },    // East Paris Plazas & Bayfront
+  { x0: 640, x1: 980, z0: 76, z1: 108, count: 32 }       // South Frigate Bay Esplanade
 ];
 
 const EXCLUDE_SPOTS_SQ = [
@@ -28,324 +38,639 @@ const EXCLUDE_SPOTS_SQ = [
   [1145, 40.8, 100]   // East Tugboat Ramp Top (10^2)
 ];
 
-// Compact numeric hash key helpers (eliminates ~50k template strings & .split(',') allocations)
-const packGrid = (gx, gz) => (gx + 512) * 1024 + (gz + 512);
-const packVKey = (x, y, z, scale = 20) =>
-  ((Math.round(x * scale) + 16384) * 32768 + (Math.round(y * scale) + 16384)) * 32768 + (Math.round(z * scale) + 16384);
-
-/**
- * Extracts distinct standing person/couple archetypes from `group_of_people.glb`.
- * Restores legacy KHR_materials_pbrSpecularGlossiness colors (ignored by modern GLTFLoader)
- * and bakes them into vertex colors so all archetypes render in 1 shared InstancedMesh material.
- */
-function extractCrowdArchetypes(gltf, maxArchetypes = 8) {
-  const scene = gltf?.scene;
-  if (!scene) return [];
-  scene.updateMatrixWorld(true);
-
-  const matColorByName = new Map();
-  const jsonMats = gltf?.parser?.json?.materials || [];
-  for (let i = 0; i < jsonMats.length; i++) {
-    const m = jsonMats[i];
-    const df =
-      m?.extensions?.KHR_materials_pbrSpecularGlossiness?.diffuseFactor ||
-      m?.pbrMetallicRoughness?.baseColorFactor;
-    if (df && m.name) {
-      const r = Math.min(0.92, Math.max(0.03, df[0]));
-      const g = Math.min(0.92, Math.max(0.03, df[1]));
-      const b = Math.min(0.92, Math.max(0.03, df[2]));
-      matColorByName.set(m.name, new THREE.Color().setRGB(r, g, b, THREE.SRGBColorSpace));
-    }
-  }
-
-  const CELL = 6;
-  const cells = new Map();
-  const vA = new THREE.Vector3(), vB = new THREE.Vector3(), vC = new THREE.Vector3();
-  const fallbackColor = new THREE.Color('#7a8290');
-
-  scene.traverse((child) => {
-    if (!child.isMesh || !child.geometry) return;
-    const pos = child.geometry.attributes.position;
-    if (!pos) return;
-    const idx = child.geometry.index;
-    const mat = Array.isArray(child.material) ? child.material[0] : child.material;
-    const col = (mat?.name && matColorByName.get(mat.name)) || mat?.color || fallbackColor;
-    const cr = col.r, cg = col.g, cb = col.b;
-
-    const triCount = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
-    for (let t = 0; t < triCount; t++) {
-      const i0 = idx ? idx.getX(t * 3) : t * 3;
-      const i1 = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
-      const i2 = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
-
-      vA.fromBufferAttribute(pos, i0).applyMatrix4(child.matrixWorld);
-      vB.fromBufferAttribute(pos, i1).applyMatrix4(child.matrixWorld);
-      vC.fromBufferAttribute(pos, i2).applyMatrix4(child.matrixWorld);
-
-      const cy = (vA.y + vB.y + vC.y) / 3;
-      if (cy < -6 || cy > 85) continue;
-      const cx = (vA.x + vB.x + vC.x) / 3;
-      const cz = (vA.z + vB.z + vC.z) / 3;
-
-      const key = packGrid(Math.floor(cx / CELL), Math.floor(cz / CELL));
-      let bucket = cells.get(key);
-      if (!bucket) { bucket = []; cells.set(key, bucket); }
-      bucket.push(vA.x, vA.y, vA.z, vB.x, vB.y, vB.z, vC.x, vC.y, vC.z, cr, cg, cb);
-    }
-  });
-
-  // Flood-fill adjacent cells into distinct intact people/couple clusters (flat stride 12 floats/tri)
-  const visited = new Set();
-  const candidates = [];
-
-  for (const key of cells.keys()) {
-    if (visited.has(key)) continue;
-    const queue = [key];
-    visited.add(key);
-    const tris = [];
-    let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, minZ = 1e9, maxZ = -1e9;
-
-    while (queue.length) {
-      const cur = queue.pop();
-      const bucket = cells.get(cur);
-      for (let i = 0; i < bucket.length; i += 12) {
-        for (let k = 0; k < 9; k += 3) {
-          const x = bucket[i + k], y = bucket[i + k + 1], z = bucket[i + k + 2];
-          if (x < minX) minX = x; if (x > maxX) maxX = x;
-          if (y < minY) minY = y; if (y > maxY) maxY = y;
-          if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
-        }
-        for (let j = 0; j < 12; j++) tris.push(bucket[i + j]);
-      }
-      const gx = Math.floor(cur / 1024) - 512;
-      const gz = (cur % 1024) - 512;
-      for (let dx = -1; dx <= 1; dx++) {
-        for (let dz = -1; dz <= 1; dz++) {
-          const nk = packGrid(gx + dx, gz + dz);
-          if (cells.has(nk) && !visited.has(nk)) { visited.add(nk); queue.push(nk); }
-        }
-      }
-    }
-
-    const triCnt = tris.length / 12;
-    const h = maxY - minY, w = maxX - minX, d = maxZ - minZ;
-    if (triCnt >= 300 && triCnt <= 1300 && h >= 55 && h <= 78 && minY > -3 && w < 38 && d < 38) {
-      candidates.push({ tris, triCnt, minY, cx: (minX + maxX) / 2, cz: (minZ + maxZ) / 2, h });
-    }
-  }
-
-  candidates.sort((a, b) => a.triCnt - b.triCnt);
-  const picked = [];
-  const step = Math.max(1, Math.floor(candidates.length / maxArchetypes));
-  for (let i = 0; i < candidates.length && picked.length < maxArchetypes; i += step) {
-    picked.push(candidates[i]);
-  }
-
-  const p0 = new THREE.Vector3(), p1 = new THREE.Vector3(), p2 = new THREE.Vector3();
-  const e2 = new THREE.Vector3(), fn = new THREE.Vector3(), planeN = new THREE.Vector3();
-
-  return picked.map(({ tris, minY, cx, cz, h }) => {
-    const scale = 1.68 / Math.max(1, h);
-    const widthBoost = 1.14;
-
-    planeN.set(0, 0, 1);
-    for (let t = 0; t < tris.length; t += 12) {
-      p0.set(tris[t], tris[t + 1], tris[t + 2]);
-      p1.set(tris[t + 3], tris[t + 4], tris[t + 5]);
-      p2.set(tris[t + 6], tris[t + 7], tris[t + 8]);
-      fn.subVectors(p1, p0).cross(e2.subVectors(p2, p0));
-      if (fn.lengthSq() > 1e-6) { planeN.copy(fn).normalize(); break; }
-    }
-
-    const frontIdx = [];
-    const backIdx = [];
-    const edgeCounts = new Map();
-    const edgeData = new Map();
-    const adj = new Map();
-
-    for (let t = 0; t < tris.length; t += 12) {
-      p0.set(tris[t], tris[t + 1], tris[t + 2]);
-      p1.set(tris[t + 3], tris[t + 4], tris[t + 5]);
-      p2.set(tris[t + 6], tris[t + 7], tris[t + 8]);
-      fn.subVectors(p1, p0).cross(e2.subVectors(p2, p0));
-      if (fn.dot(planeN) >= 0) {
-        frontIdx.push(t);
-        const k0 = packVKey(p0.x, p0.y, p0.z), k1 = packVKey(p1.x, p1.y, p1.z), k2 = packVKey(p2.x, p2.y, p2.z);
-        const ks = [k0, k1, k2];
-        for (let e = 0; e < 3; e++) {
-          const a = e, b = (e + 1) % 3;
-          const ka = ks[a], kb = ks[b];
-          if (ka === kb) continue;
-          let sa = adj.get(ka); if (!sa) { sa = new Set(); adj.set(ka, sa); }
-          let sb = adj.get(kb); if (!sb) { sb = new Set(); adj.set(kb, sb); }
-          sa.add(kb);
-          sb.add(ka);
-          const ek = ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
-          edgeCounts.set(ek, (edgeCounts.get(ek) || 0) + 1);
-          if (!edgeData.has(ek)) {
-            edgeData.set(ek, [
-              tris[t + a * 3], tris[t + a * 3 + 1], tris[t + a * 3 + 2], ka,
-              tris[t + b * 3], tris[t + b * 3 + 1], tris[t + b * 3 + 2], kb,
-              tris[t + 9], tris[t + 10], tris[t + 11]
-            ]);
-          }
-        }
-      } else {
-        backIdx.push(t);
-      }
-    }
-
-    const ringDist = new Map();
-    const bfsQ = [];
-    const boundaryEdges = [];
-    for (const [ek, cnt] of edgeCounts.entries()) {
-      if (cnt === 1) {
-        const info = edgeData.get(ek);
-        boundaryEdges.push(info);
-        if (!ringDist.has(info[3])) { ringDist.set(info[3], 0); bfsQ.push(info[3]); }
-        if (!ringDist.has(info[7])) { ringDist.set(info[7], 0); bfsQ.push(info[7]); }
-      }
-    }
-    for (let head = 0; head < bfsQ.length; head++) {
-      const u = bfsQ[head];
-      const du = ringDist.get(u);
-      if (du >= 2) continue;
-      const nbrs = adj.get(u);
-      if (!nbrs) continue;
-      for (const nb of nbrs) {
-        if (!ringDist.has(nb)) { ringDist.set(nb, du + 1); bfsQ.push(nb); }
-      }
-    }
-
-    const halfDepthFor = (k) => {
-      const r = ringDist.get(k);
-      return r === 0 ? 0.055 : r === 1 ? 0.12 : 0.16;
-    };
-
-    const totalTris = frontIdx.length + backIdx.length + boundaryEdges.length * 2;
-    const positions = new Float32Array(totalTris * 9);
-    const colors = new Float32Array(totalTris * 9);
-    let triOut = 0;
-
-    const pushVertex = (outIdx, vx, vy, vz, offX, offY, offZ, cr, cg, cb) => {
-      positions[outIdx]     = (vx - cx) * scale * widthBoost + offX;
-      positions[outIdx + 1] = (vy - minY) * scale + offY;
-      positions[outIdx + 2] = (vz - cz) * scale * widthBoost + offZ;
-      colors[outIdx]        = cr;
-      colors[outIdx + 1]    = cg;
-      colors[outIdx + 2]    = cb;
-    };
-
-    const emitShell = (list, sign) => {
-      for (let i = 0; i < list.length; i++) {
-        const t = list[i];
-        const cr = tris[t + 9], cg = tris[t + 10], cb = tris[t + 11];
-        for (let v = 0; v < 3; v++) {
-          const vx = tris[t + v * 3], vy = tris[t + v * 3 + 1], vz = tris[t + v * 3 + 2];
-          const hd = halfDepthFor(packVKey(vx, vy, vz)) * sign;
-          pushVertex((triOut * 3 + v) * 3, vx, vy, vz, planeN.x * hd, planeN.y * hd, planeN.z * hd, cr, cg, cb);
-        }
-        triOut++;
-      }
-    };
-
-    emitShell(frontIdx, 1);
-    emitShell(backIdx, -1);
-
-    for (let i = 0; i < boundaryEdges.length; i++) {
-      const [ax, ay, az, ak, bx, by, bz, bk, cr, cg, cb] = boundaryEdges[i];
-      const ha = halfDepthFor(ak), hb = halfDepthFor(bk);
-      const b0 = triOut * 9;
-      pushVertex(b0,     ax, ay, az,  planeN.x * ha,  planeN.y * ha,  planeN.z * ha, cr, cg, cb);
-      pushVertex(b0 + 3, ax, ay, az, -planeN.x * ha, -planeN.y * ha, -planeN.z * ha, cr, cg, cb);
-      pushVertex(b0 + 6, bx, by, bz,  planeN.x * hb,  planeN.y * hb,  planeN.z * hb, cr, cg, cb);
-      triOut++;
-      const b1 = triOut * 9;
-      pushVertex(b1,     ax, ay, az, -planeN.x * ha, -planeN.y * ha, -planeN.z * ha, cr, cg, cb);
-      pushVertex(b1 + 3, bx, by, bz, -planeN.x * hb, -planeN.y * hb, -planeN.z * hb, cr, cg, cb);
-      pushVertex(b1 + 6, bx, by, bz,  planeN.x * hb,  planeN.y * hb,  planeN.z * hb, cr, cg, cb);
-      triOut++;
-    }
-
-    const normals = new Float32Array(totalTris * 9);
-    const nMap = new Map();
-    const nKeys = new Array(totalTris * 3);
-    for (let t = 0; t < totalTris; t++) {
-      const b = t * 9;
-      p0.set(positions[b], positions[b + 1], positions[b + 2]);
-      p1.set(positions[b + 3], positions[b + 4], positions[b + 5]);
-      p2.set(positions[b + 6], positions[b + 7], positions[b + 8]);
-      fn.subVectors(p1, p0).cross(e2.subVectors(p2, p0));
-      for (let v = 0; v < 3; v++) {
-        const vi = t * 3 + v;
-        const o = vi * 3;
-        const nk = packVKey(positions[o], positions[o + 1], positions[o + 2], 500);
-        nKeys[vi] = nk;
-        let acc = nMap.get(nk);
-        if (!acc) { acc = [0, 0, 0]; nMap.set(nk, acc); }
-        acc[0] += fn.x; acc[1] += fn.y; acc[2] += fn.z;
-      }
-    }
-    for (let vi = 0; vi < totalTris * 3; vi++) {
-      const acc = nMap.get(nKeys[vi]);
-      const len = Math.hypot(acc[0], acc[1], acc[2]) || 1;
-      const o = vi * 3;
-      normals[o]     = acc[0] / len;
-      normals[o + 1] = acc[1] / len;
-      normals[o + 2] = acc[2] / len;
-    }
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    geo.computeBoundingSphere();
-    return geo;
-  });
-}
-
 const _crowdMat = new THREE.Matrix4();
-const WALK_ACTIVE_RADIUS_SQ = 165 * 165;
 
 function writePedestrianMatrix(px, py, pz, sinY, cosY, scale, mesh, index) {
   const me = _crowdMat.elements;
-  const c = cosY * scale, s = sinY * scale;
-  me[0] = c;  me[1] = 0;     me[2] = -s; me[3] = 0;
-  me[4] = 0;  me[5] = scale; me[6] = 0;  me[7] = 0;
-  me[8] = s;  me[9] = 0;     me[10] = c; me[11] = 0;
-  me[12] = px; me[13] = py;  me[14] = pz; me[15] = 1;
+  const c = cosY * scale;
+  const s = sinY * scale;
+  me[0] = c;   me[1] = 0;     me[2] = -s;  me[3] = 0;
+  me[4] = 0;   me[5] = scale; me[6] = 0;   me[7] = 0;
+  me[8] = s;   me[9] = 0;     me[10] = c;  me[11] = 0;
+  me[12] = px; me[13] = py;   me[14] = pz; me[15] = 1;
   mesh.setMatrixAt(index, _crowdMat);
 }
 
+function writeShadowMatrix(px, py, pz, scale, mesh, index) {
+  const me = _crowdMat.elements;
+  me[0] = scale; me[1] = 0;  me[2] = 0;     me[3] = 0;
+  me[4] = 0;     me[5] = 1;  me[6] = 0;     me[7] = 0;
+  me[8] = 0;     me[9] = 0;  me[10] = scale; me[11] = 0;
+  me[12] = px;   me[13] = py; me[14] = pz;  me[15] = 1;
+  mesh.setMatrixAt(index, _crowdMat);
+}
+
+function createContactShadowAssets() {
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const half = size / 2;
+  const grad = ctx.createRadialGradient(half, half, 2, half, half, half);
+  grad.addColorStop(0, 'rgba(8, 10, 14, 0.52)');
+  grad.addColorStop(0.5, 'rgba(8, 10, 14, 0.24)');
+  grad.addColorStop(1, 'rgba(8, 10, 14, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+
+  const geo = new THREE.PlaneGeometry(0.95, 0.95);
+  geo.rotateX(-Math.PI / 2);
+
+  const mat = new THREE.MeshBasicMaterial({
+    map: tex,
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    opacity: 0.72
+  });
+
+  // GPU distance culling for shadow quads beyond 150m
+  mat.customProgramCacheKey = () => 'npc-shadow-cull-v1';
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <project_vertex>',
+      `#include <project_vertex>
+#ifdef USE_INSTANCING
+  vec3 shDelta = (modelMatrix * instanceMatrix[3]).xyz - cameraPosition;
+  if (dot(shDelta, shDelta) > ${SHADOW_CULL_RADIUS_SQ.toFixed(1)}) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  }
+#endif`
+    );
+  };
+
+  return { geo, mat, tex };
+}
+
+function createVatMaterial(origMat, posTex, normTex, sharedTimeUniform) {
+  const origMap = Array.isArray(origMat) ? origMat[0]?.map : origMat?.map;
+  if (origMap) {
+    origMap.colorSpace = THREE.SRGBColorSpace;
+    origMap.anisotropy = 4;
+    origMap.needsUpdate = true;
+  }
+
+  const mat = new THREE.MeshStandardMaterial({
+    map: origMap || null,
+    color: 0xffffff,
+    roughness: 0.78,
+    metalness: 0.02,
+    envMapIntensity: 0.5,
+    side: THREE.DoubleSide
+  });
+
+  mat.customProgramCacheKey = () => 'vat-npc-walk-v2';
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uPosTex = { value: posTex };
+    shader.uniforms.uNormTex = { value: normTex };
+    shader.uniforms.uTime = sharedTimeUniform;
+    shader.uniforms.uNumFrames = { value: VAT_FRAMES };
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+attribute float aVertexIndex;
+attribute vec2 aAnim;
+uniform sampler2D uPosTex;
+uniform sampler2D uNormTex;
+uniform float uTime;
+uniform float uNumFrames;`
+      )
+      .replace(
+        '#include <beginnormal_vertex>',
+        `#ifdef USE_INSTANCING
+  vec3 vatInstDelta = (modelMatrix * instanceMatrix[3]).xyz - cameraPosition;
+  bool vatCulled = dot(vatInstDelta, vatInstDelta) > ${GPU_CULL_RADIUS_SQ.toFixed(1)};
+#else
+  bool vatCulled = false;
+#endif
+int vatV = int(aVertexIndex + 0.5);
+int vatF0 = 0;
+int vatF1 = 0;
+float vatAlpha = 0.0;
+vec3 objectNormal = vec3(0.0, 1.0, 0.0);
+if (!vatCulled) {
+  float vatCycle = fract(uTime * aAnim.y + aAnim.x) * uNumFrames;
+  int vatMaxF = int(uNumFrames) - 1;
+  vatF0 = clamp(int(floor(vatCycle)), 0, vatMaxF);
+  vatF1 = vatF0 == vatMaxF ? 0 : vatF0 + 1;
+  vatAlpha = fract(vatCycle);
+  vec3 vatN0 = texelFetch(uNormTex, ivec2(vatV, vatF0), 0).xyz;
+  vec3 vatN1 = texelFetch(uNormTex, ivec2(vatV, vatF1), 0).xyz;
+  objectNormal = normalize(mix(vatN0, vatN1, vatAlpha));
+}
+#ifdef USE_TANGENT
+  vec3 objectTangent = vec3(tangent.xyz);
+#endif`
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `vec3 transformed = vec3(0.0);
+if (!vatCulled) {
+  vec3 vatP0 = texelFetch(uPosTex, ivec2(vatV, vatF0), 0).xyz;
+  vec3 vatP1 = texelFetch(uPosTex, ivec2(vatV, vatF1), 0).xyz;
+  transformed = mix(vatP0, vatP1, vatAlpha);
+}`
+      )
+      .replace(
+        '#include <project_vertex>',
+        `#include <project_vertex>
+if (vatCulled) {
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+}`
+      );
+  };
+
+  return mat;
+}
+
 /**
- * Lightweight instanced pedestrian crowds populating Paris plazas, parks & sidewalks.
- * Places ~720 pedestrians in social groups & strolling pairs using 8 InstancedMesh draw calls.
+ * Samples a 30Hz flat COM1 position array at arbitrary continuous time t within [segStart, segEnd].
+ */
+function sampleCom1XZ(samplePosBuf, segStart, segEnd, dt, t, out) {
+  const fIdx = Math.max(segStart, Math.min(segEnd, t / dt));
+  const i0 = Math.floor(fIdx);
+  const i1 = Math.min(segEnd, i0 + 1);
+  const a = fIdx - i0;
+  const o0 = i0 * 3;
+  const o1 = i1 * 3;
+  out[0] = samplePosBuf[o0] + (samplePosBuf[o1] - samplePosBuf[o0]) * a;
+  out[1] = samplePosBuf[o0 + 2] + (samplePosBuf[o1 + 2] - samplePosBuf[o0 + 2]) * a;
+}
+
+/**
+ * Extracts all 20 distinct rigged people from `just_people.glb`, detects each person's
+ * cleanest continuous stride cycle, removes global path translation/yaw, and bakes 32
+ * loop-closed skeletal animation frames into HalfFloat GPU Vertex Animation Textures (VAT).
+ */
+function buildWalkingArchetypes(gltf, sharedTimeUniform) {
+  const scene = gltf?.scene;
+  const clip = gltf?.animations?.[0];
+  if (!scene || !clip) return [];
+
+  scene.updateMatrixWorld(true);
+
+  const skinnedMeshes = [];
+  scene.traverse((child) => {
+    if (child.isSkinnedMesh && child.geometry?.attributes?.position?.count >= 100 && child.skeleton) {
+      skinnedMeshes.push(child);
+    }
+  });
+  if (skinnedMeshes.length === 0) return [];
+
+  let maxVertCount = 0;
+  let maxKeyBones = 0;
+  const chars = [];
+
+  for (let mIdx = 0; mIdx < skinnedMeshes.length; mIdx++) {
+    const mesh = skinnedMeshes[mIdx];
+    const geo = mesh.geometry;
+    const vertCount = geo.attributes.position.count;
+    if (vertCount > maxVertCount) maxVertCount = vertCount;
+
+    const skinIdxAttr = geo.attributes.skinIndex;
+    const skinWtAttr = geo.attributes.skinWeight;
+    const bones = mesh.skeleton.bones;
+    const boneInverses = mesh.skeleton.boneInverses;
+
+    const usedBoneSet = new Set();
+    let seedBoneIdx = 0;
+    let bestSeedW = -1;
+    for (let i = 0; i < skinIdxAttr.count; i++) {
+      for (let k = 0; k < 4; k++) {
+        const w = skinWtAttr.getComponent(i, k);
+        if (w > 0) {
+          const bi = skinIdxAttr.getComponent(i, k);
+          usedBoneSet.add(bi);
+          if (i === 0 && w > bestSeedW) {
+            bestSeedW = w;
+            seedBoneIdx = bi;
+          }
+        }
+      }
+    }
+
+    let com1Bone = bones[seedBoneIdx];
+    while (com1Bone?.parent && com1Bone.parent.isBone && !com1Bone.parent.name.includes('_rootJoint')) {
+      com1Bone = com1Bone.parent;
+    }
+    if (!com1Bone) continue;
+
+    const subtreeNames = new Set();
+    const keyBones = [];
+    const stack = [com1Bone];
+    while (stack.length) {
+      const node = stack.pop();
+      subtreeNames.add(node.name);
+      if (
+        node.name.includes('Thigh') ||
+        node.name.includes('Calf') ||
+        node.name.includes('UpperArm') ||
+        node.name.includes('Becken') ||
+        node.name.includes('COM2')
+      ) {
+        keyBones.push(node);
+      }
+      for (let c = 0; c < node.children.length; c++) {
+        stack.push(node.children[c]);
+      }
+    }
+    if (keyBones.length > maxKeyBones) maxKeyBones = keyBones.length;
+
+    const charTracks = clip.tracks.filter((tr) => {
+      const parsed = THREE.PropertyBinding.parseTrackName(tr.name);
+      const targetName = parsed?.nodeName || tr.name.slice(0, tr.name.lastIndexOf('.'));
+      return subtreeNames.has(targetName);
+    });
+
+    chars.push({
+      mesh,
+      geo,
+      com1Bone,
+      keyBones,
+      charClip: new THREE.AnimationClip(`walk_${mIdx}`, clip.duration, charTracks),
+      usedBoneIndices: Array.from(usedBoneSet),
+      bones,
+      boneInverses,
+      boneMats: new Float32Array(bones.length * 16)
+    });
+  }
+
+  if (chars.length === 0) return [];
+
+  const dt = 1 / 30;
+  const numSamples = Math.max(30, Math.floor(clip.duration / dt));
+  const minFrames = Math.ceil(0.80 / dt);
+  const maxFrames = Math.floor(1.75 / dt);
+
+  // Reusable scratch buffers across all 20 characters (eliminates ~70k object allocations)
+  const sampleTimes = new Float32Array(numSamples);
+  for (let s = 0; s < numSamples; s++) {
+    sampleTimes[s] = Math.min(clip.duration - 1e-4, s * dt);
+  }
+  const samplePosBuf = new Float32Array(numSamples * 3);
+  const sampleQuatBuf = new Float32Array(numSamples * maxKeyBones * 4);
+  const framePosBuf = new Float32Array((VAT_FRAMES + 1) * maxVertCount * 3);
+  const frameNormBuf = new Float32Array((VAT_FRAMES + 1) * maxVertCount * 3);
+
+  const tmpMat = new THREE.Matrix4();
+  const vTmp = new THREE.Vector3();
+  const comA = [0, 0];
+  const comB = [0, 0];
+  const toHalf = THREE.DataUtils.toHalfFloat;
+
+  const archetypes = [];
+
+  for (let cIdx = 0; cIdx < chars.length; cIdx++) {
+    const ch = chars[cIdx];
+    const keyCount = ch.keyBones.length;
+    const mixer = new THREE.AnimationMixer(ch.com1Bone);
+    const action = mixer.clipAction(ch.charClip);
+    action.play();
+
+    // 1. Sample COM1 positions + key limb quaternions into flat typed arrays
+    for (let s = 0; s < numSamples; s++) {
+      mixer.setTime(sampleTimes[s]);
+      ch.com1Bone.updateWorldMatrix(false, true);
+      const ce = ch.com1Bone.matrixWorld.elements;
+      const pOff = s * 3;
+      samplePosBuf[pOff]     = ce[12];
+      samplePosBuf[pOff + 1] = ce[13];
+      samplePosBuf[pOff + 2] = ce[14];
+
+      const qBase = s * keyCount * 4;
+      for (let k = 0; k < keyCount; k++) {
+        const q = ch.keyBones[k].quaternion;
+        const qo = qBase + k * 4;
+        sampleQuatBuf[qo]     = q.x;
+        sampleQuatBuf[qo + 1] = q.y;
+        sampleQuatBuf[qo + 2] = q.z;
+        sampleQuatBuf[qo + 3] = q.w;
+      }
+    }
+
+    // Find longest continuous segment without flow-field teleport jumps (> 0.5m between 30Hz frames)
+    let segStart = 0;
+    let segEnd = numSamples - 1;
+    let curStart = 0;
+    let bestSegLen = 0;
+    for (let s = 1; s < numSamples; s++) {
+      const o0 = (s - 1) * 3;
+      const o1 = s * 3;
+      const dx = samplePosBuf[o1] - samplePosBuf[o0];
+      const dy = samplePosBuf[o1 + 1] - samplePosBuf[o0 + 1];
+      const dz = samplePosBuf[o1 + 2] - samplePosBuf[o0 + 2];
+      if (dx * dx + dy * dy + dz * dz > 0.25) {
+        if (s - 1 - curStart > bestSegLen) {
+          bestSegLen = s - 1 - curStart;
+          segStart = curStart;
+          segEnd = s - 1;
+        }
+        curStart = s;
+      }
+    }
+    if (numSamples - 1 - curStart > bestSegLen) {
+      segStart = curStart;
+      segEnd = numSamples - 1;
+    }
+
+    let bestErr = 1e9;
+    let bestI = segStart;
+    let bestJ = Math.min(segEnd, segStart + minFrames);
+
+    for (let i = segStart; i <= segEnd - minFrames; i++) {
+      const jLimit = Math.min(segEnd, i + maxFrames);
+      const pi = i * 3;
+      const qiBase = i * keyCount * 4;
+      for (let j = i + minFrames; j <= jLimit; j++) {
+        const dur = sampleTimes[j] - sampleTimes[i];
+        const pj = j * 3;
+        const dx = samplePosBuf[pj] - samplePosBuf[pi];
+        const dz = samplePosBuf[pj + 2] - samplePosBuf[pi + 2];
+        const distXZ = Math.hypot(dx, dz);
+        if (distXZ / dur < 0.9) continue;
+
+        let err = Math.abs(samplePosBuf[pj + 1] - samplePosBuf[pi + 1]) * 5.0;
+        const qjBase = j * keyCount * 4;
+        for (let k = 0; k < keyCount; k++) {
+          const ao = qiBase + k * 4;
+          const bo = qjBase + k * 4;
+          const dot = Math.abs(
+            sampleQuatBuf[ao]     * sampleQuatBuf[bo] +
+            sampleQuatBuf[ao + 1] * sampleQuatBuf[bo + 1] +
+            sampleQuatBuf[ao + 2] * sampleQuatBuf[bo + 2] +
+            sampleQuatBuf[ao + 3] * sampleQuatBuf[bo + 3]
+          );
+          err += (1.0 - Math.min(1.0, dot)) * 10.0;
+        }
+        if (err < bestErr) {
+          bestErr = err;
+          bestI = i;
+          bestJ = j;
+        }
+      }
+    }
+
+    const tA = sampleTimes[bestI];
+    const tB = sampleTimes[bestJ];
+    const loopDur = Math.max(0.5, tB - tA);
+    const segMinT = sampleTimes[segStart];
+    const segMaxT = sampleTimes[segEnd];
+
+    const loopDist = Math.hypot(
+      samplePosBuf[bestJ * 3] - samplePosBuf[bestI * 3],
+      samplePosBuf[bestJ * 3 + 2] - samplePosBuf[bestI * 3 + 2]
+    );
+    const walkSpeed = Math.max(0.75, Math.min(3.3, (loopDist / loopDur) * HUMAN_NORM_SCALE));
+
+    // 2. Skin vertices & normals across VAT_FRAMES + 1 (last frame closes loop seamlessly)
+    const posAttr = ch.geo.attributes.position;
+    const normAttr = ch.geo.attributes.normal;
+    const vertCount = posAttr.count;
+    const frameStride = vertCount * 3;
+
+    const posArr = posAttr.array;
+    const normArr = normAttr ? normAttr.array : null;
+    const idxArr = ch.geo.attributes.skinIndex.array;
+    const wtArr = ch.geo.attributes.skinWeight.array;
+
+    const bindMat = ch.mesh.bindMatrix;
+    const bindIdentity =
+      bindMat.elements[0] === 1 && bindMat.elements[5] === 1 && bindMat.elements[10] === 1 &&
+      bindMat.elements[12] === 0 && bindMat.elements[13] === 0 && bindMat.elements[14] === 0;
+
+    for (let f = 0; f <= VAT_FRAMES; f++) {
+      const t = tA + (f / VAT_FRAMES) * loopDur;
+
+      // Tangent velocity from already-sampled 30Hz COM1 buffer (avoids 2 extra mixer passes/frame)
+      sampleCom1XZ(samplePosBuf, segStart, segEnd, dt, Math.max(segMinT, t - 0.06), comA);
+      sampleCom1XZ(samplePosBuf, segStart, segEnd, dt, Math.min(segMaxT, t + 0.06), comB);
+      let fx = comB[0] - comA[0];
+      let fz = comB[1] - comA[1];
+      const fLen = Math.hypot(fx, fz);
+      if (fLen < 1e-4) {
+        fx = 0;
+        fz = 1;
+      } else {
+        fx /= fLen;
+        fz /= fLen;
+      }
+
+      const yaw = Math.atan2(fx, fz);
+      const cosY = Math.cos(-yaw);
+      const sinY = Math.sin(-yaw);
+
+      mixer.setTime(t);
+      ch.com1Bone.updateWorldMatrix(false, true);
+      const ce = ch.com1Bone.matrixWorld.elements;
+      const rootX = ce[12];
+      const rootZ = ce[14];
+
+      for (let u = 0; u < ch.usedBoneIndices.length; u++) {
+        const bi = ch.usedBoneIndices[u];
+        tmpMat.multiplyMatrices(ch.bones[bi].matrixWorld, ch.boneInverses[bi]);
+        if (!bindIdentity) tmpMat.multiply(bindMat);
+        ch.boneMats.set(tmpMat.elements, bi * 16);
+      }
+
+      const bm = ch.boneMats;
+      const fBase = f * frameStride;
+
+      for (let v = 0; v < vertCount; v++) {
+        const v3 = v * 3;
+        const v4 = v * 4;
+        let vx = posArr[v3];
+        let vy = posArr[v3 + 1];
+        let vz = posArr[v3 + 2];
+        if (!bindIdentity) {
+          vTmp.set(vx, vy, vz).applyMatrix4(bindMat);
+          vx = vTmp.x;
+          vy = vTmp.y;
+          vz = vTmp.z;
+        }
+        const nx = normArr ? normArr[v3] : 0;
+        const ny = normArr ? normArr[v3 + 1] : 1;
+        const nz = normArr ? normArr[v3 + 2] : 0;
+
+        let sx = 0, sy = 0, sz = 0;
+        let snx = 0, sny = 0, snz = 0;
+
+        for (let k = 0; k < 4; k++) {
+          const w = wtArr[v4 + k];
+          if (w === 0) continue;
+          const bo = idxArr[v4 + k] * 16;
+          sx  += (bm[bo]     * vx + bm[bo + 4] * vy + bm[bo + 8]  * vz + bm[bo + 12]) * w;
+          sy  += (bm[bo + 1] * vx + bm[bo + 5] * vy + bm[bo + 9]  * vz + bm[bo + 13]) * w;
+          sz  += (bm[bo + 2] * vx + bm[bo + 6] * vy + bm[bo + 10] * vz + bm[bo + 14]) * w;
+
+          snx += (bm[bo]     * nx + bm[bo + 4] * ny + bm[bo + 8]  * nz) * w;
+          sny += (bm[bo + 1] * nx + bm[bo + 5] * ny + bm[bo + 9]  * nz) * w;
+          snz += (bm[bo + 2] * nx + bm[bo + 6] * ny + bm[bo + 10] * nz) * w;
+        }
+
+        const outO = fBase + v3;
+        const dx = sx - rootX;
+        const dz = sz - rootZ;
+        framePosBuf[outO]     = dx * cosY + dz * sinY;
+        framePosBuf[outO + 1] = sy;
+        framePosBuf[outO + 2] = -dx * sinY + dz * cosY;
+
+        const rnx = snx * cosY + snz * sinY;
+        const rnz = -snx * sinY + snz * cosY;
+        const nLen = Math.hypot(rnx, sny, rnz) || 1;
+        frameNormBuf[outO]     = rnx / nLen;
+        frameNormBuf[outO + 1] = sny / nLen;
+        frameNormBuf[outO + 2] = rnz / nLen;
+      }
+    }
+
+    mixer.stopAllAction();
+    mixer.uncacheRoot(ch.com1Bone);
+
+    // 3. Distribute loop-closure residual linearly so frame VAT_FRAMES-1 wraps smoothly to frame 0
+    const endBase = VAT_FRAMES * frameStride;
+    let minY = 1e9;
+
+    for (let f = 0; f < VAT_FRAMES; f++) {
+      const alpha = f / VAT_FRAMES;
+      const fBase = f * frameStride;
+      for (let v3 = 0; v3 < frameStride; v3 += 3) {
+        const o = fBase + v3;
+        const e = endBase + v3;
+        framePosBuf[o]     += (framePosBuf[v3]     - framePosBuf[e])     * alpha;
+        framePosBuf[o + 1] += (framePosBuf[v3 + 1] - framePosBuf[e + 1]) * alpha;
+        framePosBuf[o + 2] += (framePosBuf[v3 + 2] - framePosBuf[e + 2]) * alpha;
+        if (framePosBuf[o + 1] < minY) minY = framePosBuf[o + 1];
+
+        const nx = frameNormBuf[o]     + (frameNormBuf[v3]     - frameNormBuf[e])     * alpha;
+        const ny = frameNormBuf[o + 1] + (frameNormBuf[v3 + 1] - frameNormBuf[e + 1]) * alpha;
+        const nz = frameNormBuf[o + 2] + (frameNormBuf[v3 + 2] - frameNormBuf[e + 2]) * alpha;
+        const nLen = Math.hypot(nx, ny, nz) || 1;
+        frameNormBuf[o]     = nx / nLen;
+        frameNormBuf[o + 1] = ny / nLen;
+        frameNormBuf[o + 2] = nz / nLen;
+      }
+    }
+
+    // 4. Pack normalized positions & normals into HalfFloat RGBA DataTextures (50% less VRAM & bandwidth)
+    const posTexData = new Uint16Array(vertCount * VAT_FRAMES * 4);
+    const normTexData = new Uint16Array(vertCount * VAT_FRAMES * 4);
+    const oneHalf = toHalf(1.0);
+    const zeroHalf = toHalf(0.0);
+
+    for (let f = 0; f < VAT_FRAMES; f++) {
+      const fBase = f * frameStride;
+      const rowOff = f * vertCount * 4;
+      for (let v = 0; v < vertCount; v++) {
+        const v3 = fBase + v * 3;
+        const o = rowOff + v * 4;
+        posTexData[o]     = toHalf(framePosBuf[v3] * HUMAN_NORM_SCALE);
+        posTexData[o + 1] = toHalf((framePosBuf[v3 + 1] - minY) * HUMAN_NORM_SCALE);
+        posTexData[o + 2] = toHalf(framePosBuf[v3 + 2] * HUMAN_NORM_SCALE);
+        posTexData[o + 3] = oneHalf;
+
+        normTexData[o]     = toHalf(frameNormBuf[v3]);
+        normTexData[o + 1] = toHalf(frameNormBuf[v3 + 1]);
+        normTexData[o + 2] = toHalf(frameNormBuf[v3 + 2]);
+        normTexData[o + 3] = zeroHalf;
+      }
+    }
+
+    const posTex = new THREE.DataTexture(posTexData, vertCount, VAT_FRAMES, THREE.RGBAFormat, THREE.HalfFloatType);
+    posTex.minFilter = THREE.NearestFilter;
+    posTex.magFilter = THREE.NearestFilter;
+    posTex.generateMipmaps = false;
+    posTex.needsUpdate = true;
+
+    const normTex = new THREE.DataTexture(normTexData, vertCount, VAT_FRAMES, THREE.RGBAFormat, THREE.HalfFloatType);
+    normTex.minFilter = THREE.NearestFilter;
+    normTex.magFilter = THREE.NearestFilter;
+    normTex.generateMipmaps = false;
+    normTex.needsUpdate = true;
+
+    const geo = ch.geo.clone();
+    geo.deleteAttribute('skinIndex');
+    geo.deleteAttribute('skinWeight');
+
+    const vertIdxAttr = new Float32Array(vertCount);
+    for (let v = 0; v < vertCount; v++) vertIdxAttr[v] = v;
+    geo.setAttribute('aVertexIndex', new THREE.BufferAttribute(vertIdxAttr, 1));
+    geo.boundingBox = new THREE.Box3(
+      new THREE.Vector3(-0.48, 0, -0.48),
+      new THREE.Vector3(0.48, 1.88, 0.48)
+    );
+    geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0.9, 0), 1.15);
+
+    const material = createVatMaterial(ch.mesh.material, posTex, normTex, sharedTimeUniform);
+
+    archetypes.push({
+      geo,
+      material,
+      posTex,
+      normTex,
+      loopDur,
+      walkSpeed
+    });
+  }
+
+  return archetypes;
+}
+
+/**
+ * Realistic walking city crowds powered by HalfFloat skeletal Vertex Animation Textures (VAT)
+ * from `just_people.glb`. Renders 20 distinct photo-textured people walking along multi-waypoint
+ * plaza & sidewalk circuits with GPU distance culling, synchronized ground contact shadows,
+ * and smooth ground-level car-avoidance sidestepping.
  */
 export function CityCrowds() {
   const gltf = useGLTF(NPC_MODEL_URL);
-  const archetypes = useMemo(() => extractCrowdArchetypes(gltf, 8), [gltf]);
-  const sharedMat = useMemo(() => new THREE.MeshLambertMaterial({ vertexColors: true }), []);
+  const sharedTimeUniform = useMemo(() => ({ value: 0 }), []);
+  const archetypes = useMemo(
+    () => buildWalkingArchetypes(gltf, sharedTimeUniform),
+    [gltf, sharedTimeUniform]
+  );
+  const shadowAssets = useMemo(() => createContactShadowAssets(), []);
 
-  const [buckets, setBuckets] = useState([]);
+  const [crowdData, setCrowdData] = useState(null);
   const groupRef = useRef();
   const meshRefs = useRef([]);
-  const accumRef = useRef(0);
+  const shadowMeshRef = useRef();
+  const timeOfDay = useGameStore((s) => s.timeOfDay);
+
+  useEffect(() => {
+    if (shadowAssets?.mat) {
+      shadowAssets.mat.opacity = timeOfDay === 'night' ? 0.35 : 0.72;
+    }
+  }, [shadowAssets, timeOfDay]);
 
   useEffect(() => {
     return () => {
-      archetypes.forEach((g) => g.dispose());
-      sharedMat.dispose();
+      archetypes.forEach((a) => {
+        a.geo.dispose();
+        a.material.dispose();
+        a.posTex.dispose();
+        a.normTex.dispose();
+      });
+      shadowAssets.geo.dispose();
+      shadowAssets.mat.dispose();
+      shadowAssets.tex.dispose();
       meshRefs.current.length = 0;
     };
-  }, [archetypes, sharedMat]);
+  }, [archetypes, shadowAssets]);
 
   useEffect(() => {
-    if (archetypes.length === 0) return;
+    if (archetypes.length === 0) return undefined;
+    let cancelled = false;
 
     const placeCrowds = () => {
-      if (cityColliders.length === 0) return false;
+      if (cancelled || cityColliders.length === 0) return false;
 
-      // Pre-filter Paris ground colliders once via cached world Box3 (avoids testing skyscrapers/West City ~95% faster)
       const parisColliders = [];
       for (let i = 0; i < cityColliders.length; i++) {
         const c = cityColliders[i];
@@ -368,7 +693,8 @@ export function CityCrowds() {
       const probeGround = (x, z) => {
         for (let i = 0; i < EXCLUDE_SPOTS_SQ.length; i++) {
           const [ex, ez, radSq] = EXCLUDE_SPOTS_SQ[i];
-          const dx = x - ex, dz = z - ez;
+          const dx = x - ex;
+          const dz = z - ez;
           if (dx * dx + dz * dz < radSq) return null;
         }
         hitTargets.length = 0;
@@ -402,143 +728,279 @@ export function CityCrowds() {
         return h.point.y;
       };
 
+      // Probe 25%, 50%, 75%, and 100% along each segment to avoid crossing fences, walls, or curbs
+      const canWalkSegment = (x0, y0, z0, x1, z1) => {
+        let prevY = y0;
+        for (let step = 1; step <= 4; step++) {
+          const frac = step * 0.25;
+          const sy = probeGround(x0 + (x1 - x0) * frac, z0 + (z1 - z0) * frac);
+          if (sy === null || Math.abs(sy - prevY) > 0.22) return null;
+          prevY = sy;
+        }
+        return prevY;
+      };
+
       const grouped = Array.from({ length: archetypes.length }, () => []);
+      const occupiedCells = new Set();
+      let totalCount = 0;
 
       for (const zone of PARIS_CROWD_ZONES) {
         let placed = 0;
-        for (let attempt = 0; attempt < zone.count * 14 && placed < zone.count; attempt++) {
+        for (let attempt = 0; attempt < zone.count * 16 && placed < zone.count; attempt++) {
           const ax = zone.x0 + rand() * (zone.x1 - zone.x0);
           const az = zone.z0 + rand() * (zone.z1 - zone.z0);
+          const cellKey = (Math.floor(ax / 1.4) + 2048) * 4096 + (Math.floor(az / 1.4) + 2048);
+          if (occupiedCells.has(cellKey)) continue;
           const ay = probeGround(ax, az);
           if (ay === null) continue;
 
-          const isHuddle = rand() < 0.48 && placed + 2 <= zone.count;
-          if (isHuddle) {
-            const members = 2 + (rand() < 0.45 ? 1 : 0);
-            for (let m = 0; m < members && placed < zone.count; m++) {
-              const ang = (m / members) * Math.PI * 2 + rand() * 0.6;
-              const rad = 1.1 + rand() * 1.4;
-              const px = ax + Math.cos(ang) * rad;
-              const pz = az + Math.sin(ang) * rad;
-              const py = probeGround(px, pz);
-              if (py === null || Math.abs(py - ay) > 0.25) continue;
-              const rotY = Math.atan2(ax - px, az - pz);
-              grouped[Math.floor(rand() * archetypes.length)].push({
-                x: px, y: py, z: pz,
-                dirX: Math.sin(rotY), dirZ: Math.cos(rotY),
-                scale: 0.94 + rand() * 0.14,
-                walkLen: 0, phase: 0, speed: 0
-              });
-              placed++;
+          const waypoints = [{ x: ax, y: ay, z: az }];
+          let curX = ax, curY = ay, curZ = az;
+          let heading = rand() * Math.PI * 2;
+          const maxSteps = 2 + Math.floor(rand() * 3);
+
+          for (let s = 0; s < maxSteps; s++) {
+            let foundNext = false;
+            for (let tries = 0; tries < 4; tries++) {
+              const tryAng = heading + (tries === 0 ? 0 : (rand() - 0.5) * 1.9);
+              const dist = 6.5 + rand() * 8.5;
+              const nx = curX + Math.sin(tryAng) * dist;
+              const nz = curZ + Math.cos(tryAng) * dist;
+              const ny = canWalkSegment(curX, curY, curZ, nx, nz);
+              if (ny !== null) {
+                waypoints.push({ x: nx, y: ny, z: nz });
+                curX = nx; curY = ny; curZ = nz;
+                heading = tryAng + (rand() - 0.5) * 0.9;
+                foundNext = true;
+                break;
+              }
             }
-            continue;
+            if (!foundNext) break;
           }
 
-          const angle = rand() * Math.PI * 2;
-          const dirX = Math.sin(angle), dirZ = Math.cos(angle);
-          let walkLen = 0;
-          if (rand() < zone.walkRatio) {
-            const testDist = 5.0 + rand() * 6.0;
-            const endY = probeGround(ax + dirX * testDist, az + dirZ * testDist);
-            if (endY !== null && Math.abs(endY - ay) < 0.25) walkLen = testDist;
-          }
+          if (waypoints.length < 2) continue;
 
-          grouped[Math.floor(rand() * archetypes.length)].push({
-            x: ax, y: ay, z: az,
-            dirX, dirZ,
-            scale: 0.94 + rand() * 0.14,
-            walkLen,
-            phase: rand() * Math.PI * 2,
-            speed: 0.75 + rand() * 0.65
+          const canCloseLoop =
+            waypoints.length >= 3 &&
+            canWalkSegment(curX, curY, curZ, ax, az) !== null;
+
+          const archIdx = Math.floor(rand() * archetypes.length);
+          const arch = archetypes[archIdx];
+          const heightScale = 0.93 + rand() * 0.14;
+          const speedJitter = 0.88 + rand() * 0.24;
+          const startWp = Math.floor(rand() * waypoints.length);
+          const nextWp = (startWp + 1) % waypoints.length;
+          const startFrac = rand() * 0.85;
+          const wpA = waypoints[startWp];
+          const wpB = waypoints[nextWp];
+
+          const dx = wpB.x - wpA.x;
+          const dz = wpB.z - wpA.z;
+          const dLen = Math.hypot(dx, dz) || 1;
+
+          grouped[archIdx].push({
+            x: wpA.x + dx * startFrac,
+            y: wpA.y + (wpB.y - wpA.y) * startFrac,
+            z: wpA.z + dz * startFrac,
+            dirX: dx / dLen,
+            dirZ: dz / dLen,
+            scale: heightScale,
+            walkSpeed: arch.walkSpeed * heightScale * speedJitter,
+            animPhase: rand(),
+            animFreq: speedJitter / arch.loopDur,
+            waypoints,
+            wpIdx: nextWp,
+            wpDir: 1,
+            closed: canCloseLoop,
+            shadowIdx: totalCount++
           });
+          occupiedCells.add(cellKey);
           placed++;
         }
       }
 
-      setBuckets(grouped);
+      if (!cancelled) setCrowdData({ grouped, totalCount });
       return true;
     };
 
-    if (placeCrowds()) return undefined;
+    if (placeCrowds()) return () => { cancelled = true; };
     const timer = setInterval(() => {
       if (placeCrowds()) clearInterval(timer);
     }, 300);
-    return () => clearInterval(timer);
-  }, [archetypes.length]);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [archetypes]);
 
-  useEffect(() => {
-    buckets.forEach((list, idx) => {
+  useLayoutEffect(() => {
+    if (!crowdData) return;
+    const { grouped } = crowdData;
+    const shadowMesh = shadowMeshRef.current;
+
+    grouped.forEach((list, idx) => {
       const mesh = meshRefs.current[idx];
       if (!mesh || !list.length) return;
+
+      const animArr = new Float32Array(list.length * 2);
       for (let i = 0; i < list.length; i++) {
         const p = list[i];
+        animArr[i * 2] = p.animPhase;
+        animArr[i * 2 + 1] = p.animFreq;
         writePedestrianMatrix(p.x, p.y, p.z, p.dirX, p.dirZ, p.scale, mesh, i);
+        if (shadowMesh) {
+          writeShadowMatrix(p.x, p.y + 0.025, p.z, p.scale, shadowMesh, p.shadowIdx);
+        }
       }
+      mesh.geometry.setAttribute('aAnim', new THREE.InstancedBufferAttribute(animArr, 2));
       mesh.instanceMatrix.needsUpdate = true;
-      mesh.computeBoundingSphere();
-      if (mesh.boundingSphere) mesh.boundingSphere.radius += 14;
     });
-  }, [buckets]);
 
-  // Distance-culled ~22Hz stroll animation; skips GPU updates completely when player is outside Paris
-  useFrame(({ clock, camera }, delta) => {
+    if (shadowMesh) {
+      shadowMesh.instanceMatrix.needsUpdate = true;
+    }
+  }, [crowdData]);
+
+  useFrame(({ camera }, delta) => {
     const grp = groupRef.current;
-    if (!grp || buckets.length === 0) return;
+    if (!grp || !crowdData) return;
 
-    const camX = camera.position.x, camZ = camera.position.z;
+    const camX = camera.position.x;
+    const camZ = camera.position.z;
     const inParisView = camX >= 220;
     if (grp.visible !== inParisView) grp.visible = inParisView;
     if (!inParisView) return;
 
-    accumRef.current += delta;
-    if (accumRef.current < 0.045) return;
-    accumRef.current = 0;
+    const dt = Math.min(delta, 0.05);
+    sharedTimeUniform.value += dt;
 
-    const t = clock.getElapsedTime();
-    for (let idx = 0; idx < buckets.length; idx++) {
-      const list = buckets[idx];
+    const carPos = useGameStore.getState().carPosition;
+    const carX = carPos ? carPos[0] : 1e6;
+    const carY = carPos ? carPos[1] : 1e6;
+    const carZ = carPos ? carPos[2] : 1e6;
+
+    const { grouped } = crowdData;
+    const shadowMesh = shadowMeshRef.current;
+    let shadowsMoved = false;
+    const maxTurnRate = 4.6 * dt;
+    const ySmooth = Math.min(1, dt * 6.0);
+
+    for (let idx = 0; idx < grouped.length; idx++) {
+      const list = grouped[idx];
       const mesh = meshRefs.current[idx];
       if (!mesh || !list.length) continue;
 
       let moved = false;
       for (let i = 0; i < list.length; i++) {
         const p = list[i];
-        if (p.walkLen <= 0) continue;
-        const dx = p.x - camX, dz = p.z - camZ;
-        if (dx * dx + dz * dz > WALK_ACTIVE_RADIUS_SQ) continue;
+        const cdx = p.x - camX;
+        const cdz = p.z - camZ;
+        if (cdx * cdx + cdz * cdz > WALK_ACTIVE_RADIUS_SQ) continue;
 
         moved = true;
-        const cycle = (t * p.speed + p.phase) % (Math.PI * 2);
-        const pingPong = 0.5 - 0.5 * Math.cos(cycle);
-        const sign = Math.sin(cycle) >= 0 ? 1 : -1;
-        const stepBob = Math.abs(Math.sin(t * p.speed * 4.5 + p.phase)) * 0.045;
-        writePedestrianMatrix(
-          p.x + p.dirX * p.walkLen * pingPong,
-          p.y + stepBob,
-          p.z + p.dirZ * p.walkLen * pingPong,
-          p.dirX * sign, p.dirZ * sign, p.scale,
-          mesh, i
-        );
+        const wps = p.waypoints;
+        let target = wps[p.wpIdx];
+        let tx = target.x - p.x;
+        let tz = target.z - p.z;
+        let distSq = tx * tx + tz * tz;
+
+        if (distSq < 0.85) {
+          if (p.closed) {
+            p.wpIdx = (p.wpIdx + 1) % wps.length;
+          } else {
+            let nextIdx = p.wpIdx + p.wpDir;
+            if (nextIdx >= wps.length || nextIdx < 0) {
+              p.wpDir = -p.wpDir;
+              nextIdx = p.wpIdx + p.wpDir;
+            }
+            p.wpIdx = nextIdx;
+          }
+          target = wps[p.wpIdx];
+          tx = target.x - p.x;
+          tz = target.z - p.z;
+          distSq = tx * tx + tz * tz;
+        }
+
+        const dist = Math.sqrt(distSq) || 1;
+        let wantX = tx / dist;
+        let wantZ = tz / dist;
+        let speedMul = 1.0;
+
+        // Ground-level car-avoidance sidestepping (ignores high-flying aircraft)
+        if (Math.abs(carY - p.y) < 3.5) {
+          const vx = p.x - carX;
+          const vz = p.z - carZ;
+          const carDistSq = vx * vx + vz * vz;
+          if (carDistSq < CAR_AVOID_RADIUS_SQ && carDistSq > 0.01) {
+            const carDist = Math.sqrt(carDistSq);
+            const avoidW = (CAR_AVOID_RADIUS - carDist) / CAR_AVOID_RADIUS;
+            wantX = wantX * (1 - avoidW * 0.85) + (vx / carDist) * (avoidW * 1.35);
+            wantZ = wantZ * (1 - avoidW * 0.85) + (vz / carDist) * (avoidW * 1.35);
+            const wLen = Math.hypot(wantX, wantZ) || 1;
+            wantX /= wLen;
+            wantZ /= wLen;
+            speedMul = 1.0 + avoidW * 0.5;
+          }
+        }
+
+        // Smooth angular steering toward desired heading
+        const dot = Math.max(-1, Math.min(1, p.dirX * wantX + p.dirZ * wantZ));
+        const cross = p.dirX * wantZ - p.dirZ * wantX;
+        const angDiff = Math.atan2(cross, dot);
+        const turnStep = Math.max(-maxTurnRate, Math.min(maxTurnRate, angDiff));
+        const cosT = Math.cos(turnStep);
+        const sinT = Math.sin(turnStep);
+        const ndx = p.dirX * cosT - p.dirZ * sinT;
+        const ndz = p.dirX * sinT + p.dirZ * cosT;
+        const ndLen = Math.hypot(ndx, ndz) || 1;
+        p.dirX = ndx / ndLen;
+        p.dirZ = ndz / ndLen;
+
+        const step = p.walkSpeed * speedMul * dt;
+        p.x += p.dirX * step;
+        p.z += p.dirZ * step;
+        p.y += (target.y - p.y) * ySmooth;
+
+        writePedestrianMatrix(p.x, p.y, p.z, p.dirX, p.dirZ, p.scale, mesh, i);
+
+        // Keep shadow matrix synchronized with every moving NPC; GPU culls beyond 150m
+        if (shadowMesh) {
+          writeShadowMatrix(p.x, p.y + 0.025, p.z, p.scale, shadowMesh, p.shadowIdx);
+          shadowsMoved = true;
+        }
       }
+
       if (moved) mesh.instanceMatrix.needsUpdate = true;
+    }
+
+    if (shadowsMoved && shadowMesh) {
+      shadowMesh.instanceMatrix.needsUpdate = true;
     }
   });
 
-  if (archetypes.length === 0 || buckets.length === 0) return null;
+  if (archetypes.length === 0 || !crowdData) return null;
 
   return (
     <group ref={groupRef}>
-      {archetypes.map((geo, idx) => {
-        const count = buckets[idx]?.length || 0;
+      {archetypes.map((arch, idx) => {
+        const count = crowdData.grouped[idx]?.length || 0;
         if (count === 0) return null;
         return (
           <instancedMesh
             key={idx}
             ref={(el) => { meshRefs.current[idx] = el; }}
-            args={[geo, sharedMat, count]}
+            args={[arch.geo, arch.material, count]}
+            frustumCulled={false}
           />
         );
       })}
+      {crowdData.totalCount > 0 && (
+        <instancedMesh
+          ref={shadowMeshRef}
+          args={[shadowAssets.geo, shadowAssets.mat, crowdData.totalCount]}
+          frustumCulled={false}
+        />
+      )}
     </group>
   );
 }
